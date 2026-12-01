@@ -125,6 +125,33 @@ class ProfileViewModel(
         sync.requestSync()
     }
 
+    /** [onDone] gets null when the password was changed, otherwise what went wrong. */
+    fun changePassword(current: String, new: String, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            onDone(
+                try {
+                    sync.changePassword(current, new)
+                    null
+                } catch (e: Exception) {
+                    e.toUserMessage()
+                }
+            )
+        }
+    }
+
+    /** Deletes the account on the server and its data here; the app goes back to the login screen. */
+    fun deleteAccount(password: String, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                sync.deleteAccount(password)
+                settings.resetData()
+                withContext(Dispatchers.IO) { ProfilePhotos.delete(app) }
+            } catch (e: Exception) {
+                onError(e.toUserMessage())
+            }
+        }
+    }
+
     /** Removes the account's data from this phone (it stays on the server); the app goes back to the login screen. */
     fun logout() {
         viewModelScope.launch {

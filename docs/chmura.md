@@ -117,11 +117,31 @@ tabele się nie uda, a usunięcie tabel kasuje dane wszystkich użytkowników.
 
 1. Każdy zakłada konto na ekranie startowym (*Nowe konto*).
 2. Osoba A tworzy grupę i może od razu dodać osobę B z imienia (np. „Kasia”) oraz wpisywać wspólne wydatki.
-3. W grupie: *Zaproś* pokazuje kod, np. `K7MQ-2XPA`. A wysyła go B.
-4. B: *Grupy → Dołącz z kodu* → wpisuje kod → wybiera z listy „Kasia” → *Dołącz*. Wszystkie wydatki i udziały
-   „Kasi” przechodzą na konto B, a obie osoby widzą te same salda.
+3. W grupie: menu (⋮) → *Kod grupy* pokazuje kod, np. `K7MQ-2XPA`. *Udostępnij* wysyła go z krótką instrukcją
+   (Messenger, SMS...), *Kopiuj* kopiuje sam kod.
+4. B: *Grupy → Dołącz z kodu* → wpisuje kod albo wkleja całą wiadomość (ikona schowka) → wybiera z listy „Kasia” →
+   *Dołącz*. Wszystkie wydatki i udziały „Kasi” przechodzą na konto B, a obie osoby widzą te same salda.
 5. Zmiany drugiej osoby pojawiają się same: synchronizacja startuje przy otwarciu aplikacji, po każdej zmianie, co
-   30 s, gdy aplikacja jest na ekranie, i po odzyskaniu sieci. Ręcznie: *Profil → Synchronizacja*.
+   15 s, gdy aplikacja jest na ekranie, i po odzyskaniu sieci. Od razu: pociągnij w dół listę grup albo grupę.
+   Przy zamkniętej aplikacji telefon synchronizuje się mniej więcej co 15 minut (`SyncJobService`), więc
+   powiadomienia o zmianach przychodzą też wtedy, jeśli są włączone w *Profilu*.
+6. Osoba w grupie: dotknij jej na liście członków. Kogoś bez konta (dodanego z imienia) można przemianować; osoby
+   z kontem zmieniają imię same w *Profilu*. Usunięcie osoby i wyjście z grupy (też menu ⋮ → *Opuść grupę*)
+   działają tylko przy saldzie 0 w tej grupie (najpierw *Rozlicz się*), więc salda pozostałych się nie zmieniają.
+   Wydatki tej osoby zostają w historii, a osoba z kontem może wrócić kodem grupy.
+7. Rozliczenia są **uproszczone w każdej grupie** (`DebtSimplifier`): kto jest winien najwięcej, oddaje temu, komu
+   grupa jest winna najwięcej, i tak dalej, aż wszyscy są na zero. Przy trzech i więcej osobach to mniej przelewów
+   (Ania jest winna Bartkowi, a Bartek Celinie: Ania oddaje od razu Celinie). Plan widać w grupie („Kto komu
+   oddaje”), a *Rozlicz się* i *Pulpit* pokazują tylko moje przelewy z tego planu. Remisy rozstrzyga `uid`, więc
+   każdy telefon liczy ten sam plan.
+
+### Test na jednym komputerze
+
+Drugim „telefonem” może być emulator Androida na komputerze: `scripts\uruchom-na-emulatorze.bat` uruchamia go w
+oknie, buduje i instaluje aplikację oraz wrzuca kilka zdjęć paragonów do jego galerii. Na telefonie (USB) jedno konto,
+na emulatorze drugie, i dalej jak w krokach wyżej. Bez telefonu: drugi emulator przez
+`powershell -File scripts\uruchom-na-emulatorze.ps1 -Second`. Skaner na emulatorze tylko przez *Wybierz z galerii*
+(jego aparat pokazuje wirtualny pokój). Zamknięcie: `... uruchom-na-emulatorze.ps1 -Stop`.
 
 ## Jak działa synchronizacja (dla programistów)
 
@@ -136,7 +156,8 @@ tabele się nie uda, a usunięcie tabel kasuje dane wszystkich użytkowników.
   najwyższy numer (`Session.cursor`) i prosi o nowsze wiersze ze swoich grup. Piszący trzyma blokadę licznika do
   commita, więc numery pojawiają się po kolei i żadnego wiersza nie da się przeskoczyć. Usunięcia przychodzą jako
   „nagrobki” (`deleted = 1`). Po dodaniu konta do grupy (`join_version`) serwer sam wysyła pełny stan, bo starsze
-  wiersze tej grupy mają niższe numery.
+  wiersze tej grupy mają niższe numery. To samo po usunięciu konta z grupy (`remove_member`): grupy nie ma w pełnym
+  stanie, więc telefon tej osoby ją kasuje i pisze w Aktywności, że już do niej nie należy.
 - **Bez nadpisywania:** pobrane dane są zapisywane tylko przy pustej kolejce. Inaczej starsza wersja z serwera
   mogłaby przykryć lokalną zmianę, która jeszcze nie wyszła.
 - **Konflikty:** wydatki się tylko dodaje i usuwa, więc konfliktów jest mało. Przy nazwie grupy i profilu wygrywa
@@ -148,7 +169,8 @@ tabele się nie uda, a usunięcie tabel kasuje dane wszystkich użytkowników.
 ## Test serwera
 
 `server/test/scenario.py` przechodzi przez scenariusz dwóch osób na pustej bazie: rejestracja, grupa, przejęcie
-osoby z imienia, wydatek zapisany offline, odrzucone zmiany, usuwanie i drugi telefon tego samego konta. Puść go po
+osoby z imienia, wydatek zapisany offline, odrzucone zmiany, usuwanie wydatków, usuwanie osób z grupy i wyjście
+z niej oraz drugi telefon tego samego konta. Puść go po
 każdej zmianie `api.php` albo `schema.sql`. Przechodzi na PHP 7.4 z MySQL 8.0 i z MariaDB 10.6 (Docker), na AGH
 (PHP 8.2, MariaDB 10.11) i na alwaysdata (PHP 8.5, MariaDB 11.8). Z katalogu
 repozytorium, w Git Bash, z włączonym Dockerem:
@@ -179,6 +201,10 @@ Scenariusz zakłada pustą bazę. Przed kolejnym uruchomieniem wczytaj schemat o
   config nie dotyczy.
 - **Hasła kont** są przechowywane jako `password_hash` (bcrypt). Tokeny logowania to 256 losowych bitów; serwer
   trzyma tylko ich SHA-256. Token nieużywany 180 dni wygasa, a wylogowanie usuwa go od razu.
+- **Konto w Profilu:** *Zmień hasło* (`change_password`) i *Usuń konto* (`delete_account`) wymagają obecnego hasła
+  (błędne próby liczone jak przy logowaniu). Zmiana hasła wylogowuje pozostałe telefony. Usunięcie kasuje e-mail,
+  hasło, tokeny i dane do spłat; osoba zostaje w grupach znajomych jako osoba bez konta, żeby ich salda się
+  zgadzały (mogą ją potem usunąć z grupy przy saldzie 0).
 - **Limity** (`fs_rate_events`): 10 błędnych haseł na konto i 30 na adres IP w 15 minut, 5 nowych kont na IP na
   godzinę, Gemini 60 zapytań na konto i 300 na serwer dziennie.
 - **Dostęp do danych:** każda zmiana jest sprawdzana pod kątem członkostwa w grupie. Pobierane są tylko grupy, do
@@ -195,9 +221,10 @@ Scenariusz zakłada pustą bazę. Przed kolejnym uruchomieniem wczytaj schemat o
 
 - Nie ma resetu hasła (serwer nie wysyła e-maili). W razie potrzeby ustawia się nowy hash w `fs_accounts` przez
   phpMyAdmin (`password_hash()` w PHP).
-- Synchronizacja działa, gdy aplikacja jest otwarta (oraz przy odzyskaniu sieci, póki proces żyje). Nie ma pushy
-  w tle, więc powiadomienie o wydatku drugiej osoby przychodzi przy najbliższej synchronizacji.
+- Nie ma pushy z serwera: przy zamkniętej aplikacji powiadomienie o wydatku drugiej osoby przychodzi przy
+  najbliższej synchronizacji w tle (co ok. 15 minut, Android może to opóźnić, gdy telefon śpi).
 - Zdjęcie profilowe zostaje na telefonie, inni go nie widzą.
-- Nie da się usunąć osoby z grupy ani usunąć grupy (aplikacja tego wcześniej też nie miała).
+- Osobę da się usunąć z grupy (albo samemu wyjść) tylko przy saldzie 0 w tej grupie. Całej grupy nie da się
+  usunąć, można ją zarchiwizować.
 - Ważność bazy na serwerze AGH jest powiązana z ważnością konta jej właściciela. Limit to 256 MB, czyli bardzo dużo
   jak na tę aplikację.

@@ -193,6 +193,101 @@ s, r = call("push", {"ops": [op("add_activity", {"id": uid(), "group_id": None, 
 s, pa5 = call("pull", {"since": 0}, A)
 check("B's personal activity not visible to A", all(x["description"] != "secret" for x in pa5["activity"]), pa5["activity"])
 
+# Removing people. Kasia's pizza left her 15.00 on the plus side: she cannot be removed until that is settled
+def remove(person, token, description="x nie należy już do grupy"):
+    return call("push", {"ops": [op("remove_member", {"group_id": g, "person_id": person, "activity_id": uid(),
+                                                      "description": description, "created_at": 10})]}, token)
+
+
+s, r = remove(me_b, A)
+check("removing someone with a balance rejected", r["results"][0]["ok"] is False, r)
+p = uid()
+call("push", {"ops": [op("add_person", {"group_id": g, "person_id": p, "name": "Piotr"})]}, A)
+s, r = remove(p, A, "Piotr nie należy już do grupy")
+check("removing a person added by mistake", r["results"][0]["ok"] is True, r)
+s, r = remove(p, A)
+check("removing again is harmless", r["results"][0]["ok"] is True, r)
+s, pa6 = call("pull", {"since": pa5["cursor"]}, A)
+check("A sees Piotr removed", any(m["person_id"] == p and m["deleted"] for m in pa6["members"]), pa6["members"])
+check("removal in the activity once", [x["type"] for x in pa6["activity"]].count("REMOVE_MEMBER") == 1, pa6["activity"])
+s, r = call("push", {"ops": [op("add_expense", {
+    "id": uid(), "group_id": g, "payer_id": me_a, "amount": 200, "description": "x", "category": None, "day": 1,
+    "is_settlement": False, "created_at": 1, "shares": [{"person_id": me_a, "amount": 100}, {"person_id": p, "amount": 100}],
+    "items": []})]}, A)
+check("expense with a removed person rejected", r["results"][0]["ok"] is False, r)
+
+s, pb_before = call("pull", {"since": 0}, B)
+s, r = call("push", {"ops": [op("add_expense", {
+    "id": uid(), "group_id": g, "payer_id": me_a, "amount": 1500, "description": "Spłata dla Kasi", "category": None,
+    "day": 20002, "is_settlement": True, "created_at": 11, "shares": [{"person_id": me_b, "amount": 1500}], "items": []})]}, A)
+check("A pays Kasia back", r["results"][0]["ok"] is True, r)
+s, r = remove(me_b, A, "Kasia nie należy już do grupy")
+check("removing Kasia once settled", r["results"][0]["ok"] is True, r)
+s, r = call("pull", {"since": pb_before["cursor"]}, B)
+check("removed Kasia gets a full pull without the group", r.get("full") is True and not r["groups"] and not r["expenses"], r)
+s, r = call("push", {"ops": [op("add_expense", {
+    "id": uid(), "group_id": g, "payer_id": me_b, "amount": 100, "description": "x", "category": None, "day": 1,
+    "is_settlement": False, "created_at": 1, "shares": [{"person_id": me_b, "amount": 100}], "items": []})]}, B)
+check("removed person cannot add expenses", r["results"][0]["ok"] is False, r)
+s, r = call("pull", {"since": 0}, A)
+check("a new phone of A still knows Kasia (her past expenses)", any(x["id"] == me_b for x in r["persons"]), r["persons"])
+
+s, r = call("join", {"code": "ABCD2345"}, B)
+check("Kasia can come back with the code", s == 200 and r["group_id"] == g, r)
+s, r = remove(me_b, B, "Opuszczenie grupy „Mieszkanie 2”")
+check("Kasia leaves by herself", r["results"][0]["ok"] is True, r)
+s, r = remove(me_b, B)
+check("leaving sent again is harmless", r["results"][0]["ok"] is True, r)
+s, r = call("pull", {"since": pa6["cursor"]}, A)
+check("A sees Kasia leave", any(x["type"] == "LEAVE_GROUP" for x in r["activity"])
+      and any(m["person_id"] == me_b and m["deleted"] for m in r["members"]), r)
+s, r = call("join", {"code": "ABCD2345"}, B)
+check("and join again", s == 200, r)
+
+# Renaming someone without an account; people with one name themselves
+t = uid()
+call("push", {"ops": [op("add_person", {"group_id": g, "person_id": t, "name": "Tomek"})]}, A)
+s, r = call("push", {"ops": [op("update_person", {"person_id": t, "name": "Tomasz"}),
+                             op("update_person", {"person_id": me_b, "name": "Hacked"})]}, A)
+check("rename a person without an account, not an account", [x["ok"] for x in r["results"]] == [True, False], r)
+s, r = call("pull", {"since": 0}, A)
+tomasz = [p_ for p_ in r["persons"] if p_["id"] == t]
+check("everyone gets the new name, payment details untouched", tomasz and tomasz[0]["name"] == "Tomasz", tomasz)
+
+# Changing the password: other phones are logged out, this one stays
+s, a2 = call("login", {"email": "ala@example.com", "password": "haslo1234"})
+s, r = call("change_password", {"password": "wrong-pass", "new_password": "nowehaslo1"}, A)
+check("change password: wrong current password -> 403", s == 403, (s, r))
+s, r = call("change_password", {"password": "haslo1234", "new_password": "krotkie"}, A)
+check("change password: new one too short -> 400", s == 400, (s, r))
+s, r = call("change_password", {"password": "haslo1234", "new_password": "nowehaslo1"}, A)
+check("change password", s == 200, (s, r))
+s, r = call("pull", {"since": 0}, A)
+check("this phone stays logged in", s == 200, s)
+s, r = call("pull", {"since": 0}, a2["token"])
+check("the other phone is logged out", s == 401, s)
+s, r = call("login", {"email": "ala@example.com", "password": "haslo1234"})
+check("old password no longer works", s == 401, (s, r))
+s, r = call("login", {"email": "ala@example.com", "password": "nowehaslo1"})
+check("new password works", s == 200, (s, r))
+
+# Deleting Kasia's account: she stays in the group as a person without an account
+s, r = call("delete_account", {"password": "wrong-pass"}, B)
+check("delete account: wrong password -> 403", s == 403, (s, r))
+s, before = call("pull", {"since": 0}, A)
+s, r = call("delete_account", {"password": "haslo1234"}, B)
+check("delete account", s == 200, (s, r))
+s, r = call("pull", {"since": 0}, B)
+check("deleted account's token is dead", s == 401, s)
+s, r = call("login", {"email": "kasia@example.com", "password": "haslo1234"})
+check("deleted account cannot log in", s == 401, (s, r))
+s, r = call("pull", {"since": before["cursor"]}, A)
+kasia = [p_ for p_ in r["persons"] if p_["id"] == me_b]
+check("the others see her without an account and without payment details",
+      kasia and kasia[0]["has_account"] is False and kasia[0]["payment_details"] is None, kasia)
+s, r = remove(me_b, A, "Kasia nie należy już do grupy")
+check("and can remove her (balance 0)", r["results"][0]["ok"] is True, r)
+
 s, r = call("gemini", {"model": "gemini-3.5-flash-lite", "request_json": "{}"})
 check("gemini needs login", s == 401, (s, r))
 s, r = call("gemini", {"model": "some-other-model", "request_json": "{}"}, A)

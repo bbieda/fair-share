@@ -185,7 +185,9 @@ fun RozliczScreen(
                 modifier = Modifier.size(20.dp),
             )
             Text(
-                "Salda są liczone osobno dla każdej grupy. Możesz rozliczyć całą kwotę albo tylko jej część.",
+                "Salda są liczone osobno dla każdej grupy. W grupie z trzema lub więcej osobami długi są " +
+                    "uproszczone, więc możesz oddawać komuś, z kim nie dzieliłeś wydatku, za to przelewów jest " +
+                    "jak najmniej. Możesz rozliczyć całą kwotę albo tylko jej część.",
                 fontSize = 13.sp,
                 lineHeight = 18.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

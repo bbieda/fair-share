@@ -72,6 +72,10 @@ mógłby wyciągnąć każdy, kto ją ma.
 
 - Dostęp mają tylko zalogowane konta, z dziennym limitem: 60 zapytań na konto i 300 na cały serwer. Zmienia się je
   w configu (`gemini_daily_limit`, `gemini_global_daily_limit`), a dozwolone modele w `gemini_models`.
+- **Czy to działa:** dwuklik `scripts\sprawdz-gemini.bat`. Loguje się Twoim kontem FairShare, wysyła przez serwer
+  jedno małe zapytanie do każdego modelu i pisze, co wróciło (np. „DZIALA” albo „Skanowanie z AI nie jest włączone
+  na serwerze”, gdy w configu nie ma klucza). Zużywa 1 zapytanie z dziennego limitu na model. Wynik trafia też do
+  `sprawdz-gemini.log`.
 - Bez klucza na serwerze albo bez zalogowania skaner działa tylko z ML Kit + regułami.
 - Na darmowym planie Google może używać zdjęć do trenowania, na płatnym nie.
 

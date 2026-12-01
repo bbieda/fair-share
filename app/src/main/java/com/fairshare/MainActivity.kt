@@ -28,7 +28,8 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         val app = application as FairShareApplication
-        // While the app is on screen: sync now and then every 30 s, so the others' changes show up by themselves
+        // While the app is on screen: sync now and then every 15 s, so the others' changes show up by themselves
+        // (pull down on Grupy or in a group to sync at once; SyncJobService syncs while the app is closed)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
@@ -57,6 +58,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val SYNC_INTERVAL_MS = 30_000L
+        const val SYNC_INTERVAL_MS = 15_000L
     }
 }

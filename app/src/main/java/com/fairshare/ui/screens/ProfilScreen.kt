@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Label
@@ -33,6 +34,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.LockReset
+import androidx.compose.material.icons.outlined.NoAccounts
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Person
@@ -50,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,6 +63,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -98,6 +104,8 @@ fun ProfilScreen(
     var showTheme by rememberSaveable { mutableStateOf(false) }
     var showCategories by rememberSaveable { mutableStateOf(false) }
     var confirmLogout by rememberSaveable { mutableStateOf(false) }
+    var changingPassword by rememberSaveable { mutableStateOf(false) }
+    var deletingAccount by rememberSaveable { mutableStateOf(false) }
     val account by viewModel.account.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
     val pendingChanges by viewModel.pendingChanges.collectAsStateWithLifecycle()
@@ -163,7 +171,29 @@ fun ProfilScreen(
         syncSummary = syncSummary(syncStatus, pendingChanges),
         onSyncNow = viewModel::syncNow,
         onLogout = { confirmLogout = true },
+        onChangePassword = { changingPassword = true },
+        onDeleteAccount = { deletingAccount = true },
     )
+
+    if (changingPassword) {
+        ChangePasswordDialog(
+            onDismiss = { changingPassword = false },
+            onConfirm = { current, newPassword, onResult ->
+                viewModel.changePassword(current, newPassword) { error ->
+                    if (error == null) message = "Hasło zmienione. Na innych telefonach zaloguj się nowym hasłem."
+                    onResult(error)
+                }
+            },
+        )
+    }
+
+    if (deletingAccount) {
+        DeleteAccountDialog(
+            pendingChanges = pendingChanges,
+            onDismiss = { deletingAccount = false },
+            onConfirm = { password, onError -> viewModel.deleteAccount(password, onError) },
+        )
+    }
 
     if (showPhotoOptions) {
         AlertDialog(
@@ -294,6 +324,8 @@ private fun ProfilContent(
     syncSummary: String = "",
     onSyncNow: () -> Unit = {},
     onLogout: () -> Unit = {},
+    onChangePassword: () -> Unit = {},
+    onDeleteAccount: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -400,6 +432,12 @@ private fun ProfilContent(
             onClick = onSyncNow,
         )
         ListRow(
+            Icons.Outlined.LockReset,
+            "Zmień hasło",
+            supporting = "Inne telefony z tym kontem zostaną wylogowane",
+            onClick = onChangePassword,
+        )
+        ListRow(
             Icons.AutoMirrored.Outlined.Logout,
             "Wyloguj się",
             supporting = accountEmail,
@@ -408,7 +446,124 @@ private fun ProfilContent(
             showChevron = false,
             onClick = onLogout,
         )
+        ListRow(
+            Icons.Outlined.NoAccounts,
+            "Usuń konto",
+            supporting = "Na zawsze, razem z e-mailem i hasłem",
+            iconTint = MaterialTheme.colorScheme.error,
+            headlineColor = MaterialTheme.colorScheme.error,
+            showChevron = false,
+            onClick = onDeleteAccount,
+        )
     }
+}
+
+@Composable
+private fun PasswordField(value: String, onValueChange: (String) -> Unit, label: String) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/** The current password and the new one twice; the server checks the current one. */
+@Composable
+private fun ChangePasswordDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (current: String, newPassword: String, onResult: (error: String?) -> Unit) -> Unit,
+) {
+    var current by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var repeated by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val hint = when {
+        newPassword.isNotEmpty() && newPassword.length < 8 -> "Nowe hasło musi mieć co najmniej 8 znaków"
+        repeated.isNotEmpty() && repeated != newPassword -> "Hasła się różnią"
+        else -> null
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Zmień hasło") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PasswordField(current, { current = it; error = null }, "Obecne hasło")
+                PasswordField(newPassword, { newPassword = it; error = null }, "Nowe hasło (min. 8 znaków)")
+                PasswordField(repeated, { repeated = it; error = null }, "Powtórz nowe hasło")
+                (error ?: hint)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && current.isNotEmpty() && newPassword.length >= 8 && repeated == newPassword,
+                onClick = {
+                    busy = true
+                    onConfirm(current, newPassword) { result ->
+                        busy = false
+                        if (result == null) onDismiss() else error = result
+                    }
+                },
+            ) { Text("Zmień") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Anuluj") } },
+    )
+}
+
+/**
+ * Deleting the account for good, after typing the password. The person stays in the friends' groups without an
+ * account, so their balances still add up; e-mail, password and payment details are gone.
+ */
+@Composable
+private fun DeleteAccountDialog(
+    pendingChanges: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (password: String, onError: (String) -> Unit) -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Usunąć konto?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Konto (e-mail i hasło) zniknie z serwera i nie da się go przywrócić. Twoje imię i wydatki " +
+                        "zostaną w grupach znajomych jako osoba bez konta, żeby ich salda się zgadzały. Dane do spłat znikną.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (pendingChanges > 0) {
+                    Text(
+                        "Zmiany niewysłane jeszcze na serwer ($pendingChanges) przepadną.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                PasswordField(password, { password = it; error = null }, "Hasło")
+                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && password.isNotEmpty(),
+                onClick = {
+                    busy = true
+                    onConfirm(password) { message ->
+                        busy = false
+                        error = message
+                    }
+                },
+            ) { Text("Usuń konto", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Anuluj") } },
+    )
 }
 
 @Composable

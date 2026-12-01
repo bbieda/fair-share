@@ -12,6 +12,7 @@ object Ops {
     const val UPDATE_GROUP = "update_group"
     const val ADD_PERSON = "add_person"
     const val ADD_MEMBER = "add_member"
+    const val REMOVE_MEMBER = "remove_member"
     const val ADD_EXPENSE = "add_expense"
     const val DELETE_EXPENSE = "delete_expense"
     const val UPDATE_PROFILE = "update_profile"

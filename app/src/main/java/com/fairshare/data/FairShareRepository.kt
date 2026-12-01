@@ -14,15 +14,19 @@ import com.fairshare.data.db.ExpenseShareEntity
 import com.fairshare.data.db.ExpenseShareRow
 import com.fairshare.data.db.FairShareDatabase
 import com.fairshare.data.db.GroupEntity
+import com.fairshare.data.db.GroupMemberBalance
 import com.fairshare.data.db.GroupMemberEntity
 import com.fairshare.data.db.GroupSummary
 import com.fairshare.data.db.MemberBalance
 import com.fairshare.data.db.PersonBalance
 import com.fairshare.data.db.SettlementLine
 import com.fairshare.data.db.UserEntity
+import com.fairshare.data.model.DebtSimplifier
 import com.fairshare.data.model.ExpenseCategory
 import com.fairshare.data.model.InviteCodes
 import com.fairshare.data.model.Money
+import com.fairshare.data.model.NetBalance
+import com.fairshare.data.model.Transfer
 import com.fairshare.data.sync.Ops
 import com.fairshare.data.sync.enqueue
 import com.fairshare.data.sync.json
@@ -42,6 +46,10 @@ import kotlin.math.abs
  * and sums to [price]. See [com.fairshare.data.model.ItemSplit].
  */
 data class ExpenseItemInput(val name: String, val price: Long, val shares: Map<Long, Long>)
+
+/** Who pays whom in one group after simplifying its debts; the same plan on every phone of the group. */
+fun List<MemberBalance>.simplifiedTransfers(): List<Transfer> =
+    DebtSimplifier.transfers(map { NetBalance(it.userId, it.uid, it.balance) })
 
 /** Everything the details dialog shows about one expense beyond its list row. */
 data class ExpenseDetails(
@@ -125,6 +133,21 @@ class FairShareRepository(
             db.enqueue(Ops.UPDATE_PERSON, json("person_id" to person.uid, "payment_details" to clean))
         }
         return true
+    }
+
+    /**
+     * Renames someone added by name (people with an account name themselves; the server refuses it for them).
+     * The new name shows in every group the person is in, on every phone.
+     */
+    suspend fun renamePerson(groupId: Long, userId: Long, name: String) {
+        val clean = name.cleanName() ?: return
+        write {
+            val person = users.getById(userId) ?: return@write
+            if (person.isMe || person.hasAccount || person.name == clean) return@write
+            users.update(person.copy(name = clean))
+            db.enqueue(Ops.UPDATE_PERSON, json("person_id" to person.uid, "name" to clean))
+            logActivity("RENAME_PERSON", "${person.name} to teraz $clean", groupId, involved = listOf(userId))
+        }
     }
 
     // ---------- Activity Logs ----------
@@ -224,6 +247,40 @@ class FairShareRepository(
             db.enqueue(Ops.ADD_MEMBER, json("group_id" to group.uid, "person_id" to person.uid))
             logActivity("ADD_MEMBER", "Dodano ${person.name} do grupy", groupId)
         }
+    }
+
+    /**
+     * Takes [userId] out of the group, or me: leaving it, and the group disappears from this phone. Only with a zero
+     * balance in the group (the server checks it too), so nobody else's balance changes; their past expenses stay.
+     * Returns false when the balance is not zero.
+     */
+    suspend fun removeMember(groupId: Long, userId: Long): Boolean = write {
+        val group = groups.getGroup(groupId) ?: return@write true
+        val person = users.getById(userId) ?: return@write true
+        if (userId !in groups.getMemberIds(groupId)) return@write true
+        if (groups.getMemberBalance(groupId, userId) != 0L) return@write false
+        val leaving = person.isMe
+        val description = if (leaving) "Opuszczenie grupy „${group.name}”" else "${person.name} nie należy już do grupy"
+        // Not through logActivity: the server writes this entry (same uid) only when the removal goes through
+        val entry = ActivityLogEntity(
+            groupId = if (leaving) null else groupId,
+            actionType = if (leaving) "LEAVE_GROUP" else "REMOVE_MEMBER",
+            description = description,
+            seen = true,
+        )
+        activityLogs.insert(entry)
+        db.enqueue(
+            Ops.REMOVE_MEMBER,
+            json(
+                "group_id" to group.uid,
+                "person_id" to person.uid,
+                "activity_id" to entry.uid,
+                "description" to description,
+                "created_at" to entry.timestamp,
+            ),
+        )
+        if (leaving) groups.deleteGroup(groupId) else groups.deleteMember(groupId, userId)
+        true
     }
 
     suspend fun findGroup(groupId: Long): GroupEntity? = groups.getGroup(groupId)
@@ -357,18 +414,21 @@ class FairShareRepository(
     }
 
     /**
-     * Records a repayment between me and [otherUserId] inside one group.
-     * The balance is read again from the database, so a stale screen cannot record a wrong amount.
-     * [amountGrosze] may be the full debt or a part of it.
+     * Records a repayment between me and [otherUserId] inside one group, following the group's simplified plan
+     * ([simplifiedTransfers]): only a transfer that plan has between us, up to its amount.
+     * The balances are read again from the database, so a stale screen cannot record a wrong amount.
+     * [amountGrosze] may be the full amount or a part of it.
      */
     suspend fun settleUp(groupId: Long, otherUserId: Long, amountGrosze: Long) {
         require(amountGrosze > 0) { "Kwota rozliczenia musi być większa od zera" }
         write {
             val myId = requireMeId()
-            val signedBalance = expenses.getPairBalance(groupId, myId, otherUserId)
-            require(signedBalance != 0L) { "Z tą osobą nie ma już nic do rozliczenia" }
-            require(abs(signedBalance) >= amountGrosze) { "Kwota jest większa niż saldo w tej grupie" }
-            val iOweThem = signedBalance < 0
+            val transfer = groups.getMemberBalances(groupId).simplifiedTransfers().firstOrNull {
+                (it.fromUserId == myId && it.toUserId == otherUserId) || (it.fromUserId == otherUserId && it.toUserId == myId)
+            }
+            requireNotNull(transfer) { "Z tą osobą nie ma już nic do rozliczenia" }
+            require(transfer.amount >= amountGrosze) { "Kwota jest większa niż saldo w tej grupie" }
+            val iOweThem = transfer.fromUserId == myId
             val payerId = if (iOweThem) myId else otherUserId
             val shareUserId = if (iOweThem) otherUserId else myId
             val otherName = users.getById(otherUserId)?.name ?: "osobę"
@@ -424,10 +484,49 @@ class FairShareRepository(
 
     // ---------- Balances & Statistics ----------
 
-    val personBalances: Flow<List<PersonBalance>> = meId.flatMapLatest { expenses.observePersonBalances(it) }
+    private val allMemberBalances: Flow<List<GroupMemberBalance>> = groups.observeAllMemberBalances()
 
-    val settlementLines: Flow<List<SettlementLine>> =
-        meId.flatMapLatest { expenses.observeSettlementLines(it) }.map { lines -> lines.filter { it.balance != 0L } }
+    /**
+     * What I pay and get back, per group and person, after simplifying each group's debts: in a group of three or
+     * more I may pay someone I never shared an expense with, but there are fewer transfers.
+     */
+    val settlementLines: Flow<List<SettlementLine>> = allMemberBalances.map(::settlementLinesOf)
+
+    /** Everyone sharing a group with me and what we owe each other in total, following the same plan. */
+    val personBalances: Flow<List<PersonBalance>> = allMemberBalances.map { rows ->
+        val lines = settlementLinesOf(rows)
+        rows.filter { !it.isMe }
+            .groupBy { it.userId }
+            .map { (userId, memberships) ->
+                PersonBalance(
+                    userId = userId,
+                    name = memberships.first().name,
+                    balance = lines.filter { it.userId == userId }.sumOf { it.balance },
+                    groupNames = memberships.joinToString(", ") { it.groupName },
+                )
+            }
+            .sortedWith(compareByDescending<PersonBalance> { abs(it.balance) }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    }
+
+    private fun settlementLinesOf(rows: List<GroupMemberBalance>): List<SettlementLine> =
+        rows.groupBy { it.groupId }.values.flatMap { members ->
+            val me = members.firstOrNull { it.isMe } ?: return@flatMap emptyList<SettlementLine>()
+            val byId = members.associateBy { it.userId }
+            DebtSimplifier.transfers(members.map { NetBalance(it.userId, it.uid, it.balance) })
+                .filter { it.fromUserId == me.userId || it.toUserId == me.userId }
+                .map { transfer ->
+                    val other = byId.getValue(if (transfer.fromUserId == me.userId) transfer.toUserId else transfer.fromUserId)
+                    SettlementLine(
+                        userId = other.userId,
+                        name = other.name,
+                        groupId = other.groupId,
+                        groupName = other.groupName,
+                        balance = if (transfer.toUserId == me.userId) transfer.amount else -transfer.amount,
+                        paymentDetails = other.paymentDetails,
+                        hasAccount = other.hasAccount,
+                    )
+                }
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { line: SettlementLine -> line.name }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.groupName })
 
     fun observeMyCategoryTotals(month: YearMonth, groupId: Long = -1L): Flow<List<CategoryTotal>> =
         meId.flatMapLatest {

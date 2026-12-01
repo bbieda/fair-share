@@ -57,6 +57,20 @@ interface UserDao {
     suspend fun getByIds(ids: Collection<Long>): List<UserEntity>
 }
 
+/** Members of one group with what each paid minus what each owes there (> 0: the others owe them). */
+private const val MEMBER_BALANCES = """
+    SELECT u.id AS userId, u.name AS name, u.isMe AS isMe, u.uid AS uid, u.hasAccount AS hasAccount,
+        COALESCE((SELECT SUM(e.amount) FROM expenses e
+            WHERE e.groupId = :groupId AND e.payerId = u.id), 0)
+        - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
+            INNER JOIN expenses e ON e.id = s.expenseId
+            WHERE e.groupId = :groupId AND s.userId = u.id), 0) AS balance
+    FROM users u
+    INNER JOIN group_members m ON m.userId = u.id
+    WHERE m.groupId = :groupId
+    ORDER BY u.isMe DESC, u.name COLLATE NOCASE
+"""
+
 @Dao
 interface GroupDao {
     @Insert
@@ -112,6 +126,18 @@ interface GroupDao {
     @Query("DELETE FROM group_members WHERE groupId = :groupId AND userId = :userId")
     suspend fun deleteMember(groupId: Long, userId: Long)
 
+    /** What [userId] paid in the group minus their shares in it, in grosze: > 0 the others owe them. */
+    @Query(
+        """
+        SELECT COALESCE((SELECT SUM(e.amount) FROM expenses e
+                WHERE e.groupId = :groupId AND e.payerId = :userId), 0)
+            - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
+                INNER JOIN expenses e ON e.id = s.expenseId
+                WHERE e.groupId = :groupId AND s.userId = :userId), 0)
+        """
+    )
+    suspend fun getMemberBalance(groupId: Long, userId: Long): Long
+
     @Query("SELECT * FROM friend_groups")
     suspend fun getAll(): List<GroupEntity>
 
@@ -121,21 +147,29 @@ interface GroupDao {
     @Query("DELETE FROM friend_groups WHERE id = :groupId")
     suspend fun deleteGroup(groupId: Long)
 
+    @Query(MEMBER_BALANCES)
+    fun observeMemberBalances(groupId: Long): Flow<List<MemberBalance>>
+
+    @Query(MEMBER_BALANCES)
+    suspend fun getMemberBalances(groupId: Long): List<MemberBalance>
+
+    /** Every member of every group on this phone (all of them are mine) with their balance in that group. */
     @Query(
         """
-        SELECT u.id AS userId, u.name AS name, u.isMe AS isMe,
+        SELECT g.id AS groupId, g.name AS groupName, u.id AS userId, u.uid AS uid, u.name AS name, u.isMe AS isMe,
+            u.paymentDetails AS paymentDetails, u.hasAccount AS hasAccount,
             COALESCE((SELECT SUM(e.amount) FROM expenses e
-                WHERE e.groupId = :groupId AND e.payerId = u.id), 0)
+                WHERE e.groupId = g.id AND e.payerId = u.id), 0)
             - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
                 INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = :groupId AND s.userId = u.id), 0) AS balance
-        FROM users u
-        INNER JOIN group_members m ON m.userId = u.id
-        WHERE m.groupId = :groupId
-        ORDER BY u.isMe DESC, u.name COLLATE NOCASE
+                WHERE e.groupId = g.id AND s.userId = u.id), 0) AS balance
+        FROM friend_groups g
+        INNER JOIN group_members m ON m.groupId = g.id
+        INNER JOIN users u ON u.id = m.userId
+        ORDER BY g.id
         """
     )
-    fun observeMemberBalances(groupId: Long): Flow<List<MemberBalance>>
+    fun observeAllMemberBalances(): Flow<List<GroupMemberBalance>>
 }
 
 @Dao
@@ -209,19 +243,6 @@ interface ExpenseDao {
     @Query("SELECT userId FROM expense_shares WHERE expenseId = :expenseId")
     suspend fun getShareUserIds(expenseId: Long): List<Long>
 
-    /** Current balance between me and one person inside one group. > 0: they owe me. */
-    @Query(
-        """
-        SELECT COALESCE((SELECT SUM(s.amount) FROM expense_shares s
-                INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = :groupId AND e.payerId = :meId AND s.userId = :otherId), 0)
-            - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
-                INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = :groupId AND e.payerId = :otherId AND s.userId = :meId), 0)
-        """
-    )
-    suspend fun getPairBalance(groupId: Long, meId: Long, otherId: Long): Long
-
     @Query(
         """
         SELECT e.id AS id, e.description AS description, e.category AS category,
@@ -231,7 +252,8 @@ interface ExpenseDao {
                 WHERE s.expenseId = e.id AND s.userId = :meId), 0) AS myShare,
             (SELECT COUNT(*) FROM expense_shares s WHERE s.expenseId = e.id) AS participantCount,
             e.isSettlement AS isSettlement,
-            (SELECT COUNT(*) FROM expense_items i WHERE i.expenseId = e.id) AS itemCount
+            (SELECT COUNT(*) FROM expense_items i WHERE i.expenseId = e.id) AS itemCount,
+            (SELECT GROUP_CONCAT(s.userId) FROM expense_shares s WHERE s.expenseId = e.id) AS shareUserIds
         FROM expenses e
         INNER JOIN users u ON u.id = e.payerId
         WHERE e.groupId = :groupId
@@ -239,29 +261,6 @@ interface ExpenseDao {
         """
     )
     fun observeGroupExpenses(groupId: Long, meId: Long): Flow<List<ExpenseListRow>>
-
-    @Query(
-        """
-        SELECT u.id AS userId, u.name AS name,
-            COALESCE((SELECT SUM(s.amount) FROM expense_shares s
-                INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.payerId = :meId AND s.userId = u.id), 0)
-            - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
-                INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.payerId = u.id AND s.userId = :meId), 0) AS balance,
-            (SELECT GROUP_CONCAT(g.name, ', ') FROM friend_groups g
-                WHERE EXISTS (SELECT 1 FROM group_members a WHERE a.groupId = g.id AND a.userId = u.id)
-                  AND EXISTS (SELECT 1 FROM group_members b WHERE b.groupId = g.id AND b.userId = :meId)
-            ) AS groupNames
-        FROM users u
-        WHERE u.isMe = 0
-          AND EXISTS (SELECT 1 FROM group_members a
-                INNER JOIN group_members b ON b.groupId = a.groupId
-                WHERE a.userId = u.id AND b.userId = :meId)
-        ORDER BY ABS(balance) DESC, u.name COLLATE NOCASE
-        """
-    )
-    fun observePersonBalances(meId: Long): Flow<List<PersonBalance>>
 
     @Query(
         """
@@ -314,26 +313,6 @@ interface ExpenseDao {
         """
     )
     fun observeAllSpendingByDay(fromDay: Long, toDay: Long, groupId: Long): Flow<List<DayTotal>>
-
-    @Query(
-        """
-        SELECT u.id AS userId, u.name AS name, g.id AS groupId, g.name AS groupName,
-            u.paymentDetails AS paymentDetails, u.hasAccount AS hasAccount,
-            COALESCE((SELECT SUM(s.amount) FROM expense_shares s
-                INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = g.id AND e.payerId = :meId AND s.userId = u.id), 0)
-            - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
-                INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = g.id AND e.payerId = u.id AND s.userId = :meId), 0) AS balance
-        FROM users u
-        INNER JOIN group_members mu ON mu.userId = u.id
-        INNER JOIN friend_groups g ON g.id = mu.groupId
-        INNER JOIN group_members mm ON mm.groupId = g.id AND mm.userId = :meId
-        WHERE u.isMe = 0
-        ORDER BY u.name COLLATE NOCASE, g.name COLLATE NOCASE
-        """
-    )
-    fun observeSettlementLines(meId: Long): Flow<List<SettlementLine>>
 
     @Query(
         """

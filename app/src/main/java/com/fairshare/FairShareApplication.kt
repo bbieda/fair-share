@@ -8,6 +8,7 @@ import com.fairshare.data.FairShareRepository
 import com.fairshare.data.db.FairShareDatabase
 import com.fairshare.data.sync.FairShareApi
 import com.fairshare.data.sync.Session
+import com.fairshare.data.sync.SyncJobService
 import com.fairshare.data.sync.SyncManager
 import com.fairshare.ui.ensureNotificationChannel
 
@@ -24,6 +25,8 @@ class FairShareApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel(this)
+        // Others' changes arrive while the app is closed too (about every 15 minutes)
+        SyncJobService.schedule(this)
         // Changes saved offline go out as soon as the phone is online again
         getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
