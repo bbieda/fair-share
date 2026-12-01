@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.fairshare.data.AppSettings
 import com.fairshare.data.ExpenseDetails
 import com.fairshare.data.FairShareRepository
+import com.fairshare.data.simplifiedTransfers
 import com.fairshare.data.db.ExpenseListRow
 import com.fairshare.data.db.GroupSummary
 import com.fairshare.data.db.MemberBalance
@@ -15,11 +16,37 @@ import com.fairshare.data.model.InviteCodes
 import com.fairshare.data.sync.JoinPreview
 import com.fairshare.data.sync.SyncManager
 import com.fairshare.ui.notifyIfEnabled
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+/** Pull to refresh: one sync right now, with the spinner shown until it ends and the reason when it failed. */
+class ManualSync(private val sync: SyncManager, private val scope: CoroutineScope) {
+    private val _refreshing = MutableStateFlow(false)
+    val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
+
+    private val _error = MutableStateFlow<String?>(null)
+    /** Why the last pull to refresh did not sync (offline...); null after a successful one. */
+    val error: StateFlow<String?> = _error.asStateFlow()
+
+    fun refresh() {
+        if (_refreshing.value) return
+        _refreshing.value = true
+        scope.launch {
+            val ok = try {
+                sync.syncNow()
+            } finally {
+                _refreshing.value = false
+            }
+            _error.value = if (ok) null else sync.status.value.message ?: "Nie udało się zsynchronizować, spróbuj za chwilę"
+        }
+    }
+}
 
 /** "Grupy" tab: list of groups + creating a new one. */
 class GroupsViewModel(
@@ -32,6 +59,8 @@ class GroupsViewModel(
     /** null until the first read from the database finishes. */
     val groups: StateFlow<List<GroupSummary>?> = repository.groupSummaries
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val manualSync = ManualSync(sync, viewModelScope)
 
     fun createGroup(name: String, onCreated: (groupId: Long) -> Unit) {
         if (name.isBlank()) return
@@ -74,6 +103,8 @@ class GroupsViewModel(
 
 data class GroupUiState(
     val loaded: Boolean = false,
+    /** The group is not on this phone any more: I left it or someone took me out of it. */
+    val gone: Boolean = false,
     val name: String = "",
     val archived: Boolean = false,
     /** null until the group has been sent to the server once. */
@@ -82,17 +113,31 @@ data class GroupUiState(
     val expenses: List<ExpenseListRow> = emptyList(),
     /** People known from other groups who are not in this one yet. */
     val contacts: List<UserEntity> = emptyList(),
+    /** Who pays whom to settle the whole group, simplified (fewest practical transfers). */
+    val transfers: List<TransferRow> = emptyList(),
 ) {
     val myBalance: Long get() = members.firstOrNull { it.isMe }?.balance ?: 0L
 }
+
+/** One repayment of a group's simplified plan, with the names for showing it. */
+data class TransferRow(
+    val fromName: String,
+    val toName: String,
+    val amount: Long,
+    val fromIsMe: Boolean,
+    val toIsMe: Boolean,
+)
 
 /** Single group screen: members, balances, expenses, adding people. */
 class GroupViewModel(
     savedStateHandle: SavedStateHandle,
     private val repository: FairShareRepository,
+    sync: SyncManager,
 ) : ViewModel() {
 
     val groupId: Long = checkNotNull(savedStateHandle.get<Long>(GROUP_ID_ARG)) { "Missing $GROUP_ID_ARG" }
+
+    val manualSync = ManualSync(sync, viewModelScope)
 
     val state: StateFlow<GroupUiState> = combine(
         repository.observeGroup(groupId),
@@ -101,14 +146,22 @@ class GroupViewModel(
         repository.allUsers,
     ) { group, members, expenses, users ->
         val memberIds = members.map { it.userId }.toSet()
+        val byId = members.associateBy { it.userId }
+        val transfers = members.simplifiedTransfers().mapNotNull { transfer ->
+            val from = byId[transfer.fromUserId] ?: return@mapNotNull null
+            val to = byId[transfer.toUserId] ?: return@mapNotNull null
+            TransferRow(from.name, to.name, transfer.amount, from.isMe, to.isMe)
+        }
         GroupUiState(
             loaded = true,
+            gone = group == null,
             name = group?.name.orEmpty(),
             archived = group?.archived == true,
             inviteCode = group?.inviteCode,
             members = members,
             expenses = expenses,
             contacts = users.filter { !it.isMe && it.id !in memberIds },
+            transfers = transfers,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GroupUiState())
 
@@ -119,6 +172,19 @@ class GroupViewModel(
 
     fun addContact(userId: Long) {
         viewModelScope.launch { repository.addMember(groupId, userId) }
+    }
+
+    /** My own name (profile), or the name of someone added by name; people with an account name themselves. */
+    fun renameMember(member: MemberBalance, name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            if (member.isMe) repository.renameMe(name) else repository.renamePerson(groupId, member.userId, name)
+        }
+    }
+
+    /** Takes a person out of the group, or me: leaving it. Only with a zero balance (the dialog checks it first). */
+    fun removeMember(userId: Long) {
+        viewModelScope.launch { repository.removeMember(groupId, userId) }
     }
 
     fun deleteExpense(expenseId: Long) {

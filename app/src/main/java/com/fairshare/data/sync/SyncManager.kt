@@ -124,6 +124,24 @@ class SyncManager(
         }
     }
 
+    /** New password, after checking the current one. The other phones of this account are logged out. */
+    suspend fun changePassword(current: String, new: String) {
+        mutex.withLock { api.call("change_password", json("password" to current, "new_password" to new)) }
+    }
+
+    /**
+     * Deletes the account on the server (after checking the password) and everything of it on this phone. The
+     * person stays in the friends' groups without an account, so their balances still add up.
+     */
+    suspend fun deleteAccount(password: String) {
+        mutex.withLock {
+            api.call("delete_account", json("password" to password))
+            withContext(Dispatchers.IO) { db.clearAllTables() }
+            session.clear()
+            _status.value = Status()
+        }
+    }
+
     // ---------- joining a group ----------
 
     suspend fun joinPreview(code: String): JoinPreview = mutex.withLock {
@@ -320,16 +338,26 @@ class SyncManager(
             }
         }
 
+        // The first download of an account: its history is not news
+        val historyOnly = full && session.cursor == 0L
+        val news = mutableListOf<Pair<String?, String>>()
+
         if (full) {
-            // The answer holds everything the account can see: whatever else is here was never accepted
-            groups.getAll().filter { it.uid !in seenGroups }.forEach { groups.deleteGroup(it.id) }
+            // The answer holds everything the account can see: whatever else is here was never accepted, or someone
+            // took me out of that group (the server then sends a full pull)
+            groups.getAll().filter { it.uid !in seenGroups }.forEach { group ->
+                groups.deleteGroup(group.id)
+                if (!historyOnly) {
+                    // only on this phone: the group's own feed is not mine any more
+                    val text = "Nie należysz już do grupy „${group.name}”"
+                    activity.insert(ActivityLogEntity(actionType = "REMOVED_FROM_GROUP", description = text))
+                    news += null to text
+                }
+            }
             groups.getAllMembers().filter { (it.groupId to it.userId) !in seenMembers }.forEach { groups.deleteMember(it.groupId, it.userId) }
             expenses.getAllIds().filter { it.uid !in seenExpenses }.forEach { expenses.deleteExpense(it.id) }
         }
 
-        // The first download of an account: its history is not news
-        val historyOnly = full && session.cursor == 0L
-        val news = mutableListOf<Pair<String?, String>>()
         answer.getJSONArray("activity").forEachObject { a ->
             val uid = a.getString("id")
             if (activity.countByUid(uid) > 0) return@forEachObject

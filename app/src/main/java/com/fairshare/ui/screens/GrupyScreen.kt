@@ -17,14 +17,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -32,6 +35,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -109,6 +114,8 @@ fun GrupyScreen(
     viewModel: GroupsViewModel = viewModel(factory = AppViewModelProvider.Factory),
 ) {
     val groups by viewModel.groups.collectAsStateWithLifecycle()
+    val refreshing by viewModel.manualSync.refreshing.collectAsStateWithLifecycle()
+    val syncError by viewModel.manualSync.error.collectAsStateWithLifecycle()
     var showNewGroup by rememberSaveable { mutableStateOf(false) }
     var showJoin by rememberSaveable { mutableStateOf(false) }
 
@@ -118,6 +125,9 @@ fun GrupyScreen(
         onOpenGroup = onOpenGroup,
         onNewGroup = { showNewGroup = true },
         onJoinGroup = { showJoin = true },
+        refreshing = refreshing,
+        syncError = syncError,
+        onRefresh = viewModel.manualSync::refresh,
     )
 
     if (showJoin) {
@@ -149,6 +159,7 @@ fun GrupyScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun GrupyContent(
     groups: List<GroupSummary>?,
@@ -156,89 +167,103 @@ private fun GrupyContent(
     onOpenGroup: (Long) -> Unit = {},
     onNewGroup: () -> Unit = {},
     onJoinGroup: () -> Unit = {},
+    refreshing: Boolean = false,
+    syncError: String? = null,
+    onRefresh: () -> Unit = {},
 ) {
     val active = groups.orEmpty().filter { !it.archived }.map { it.toItem() }
     val archived = groups.orEmpty().filter { it.archived }.map { it.toItem() }
     val archivedCount = archived.size
     var showArchived by rememberSaveable { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
-    ) {
-        ScreenHeader("Grupy", onProfileClick = onOpenProfile)
-        Text(
-            "Aktywne",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
-        )
-
-        if (groups == null) {
-            // Still reading the database: show nothing instead of a flash of "no groups"
-            Spacer(Modifier.height(72.dp))
-        } else if (active.isEmpty()) {
-            EmptyHint("Nie masz jeszcze żadnych grup. Utwórz pierwszą poniżej.")
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                active.forEach { group -> GroupCard(group, onClick = { onOpenGroup(group.id) }) }
-            }
-        }
-
-        Spacer(Modifier.height(8.dp))
-        OutlinedRow(modifier = Modifier.fillMaxWidth(), onClick = { showArchived = !showArchived }) {
-            Row(
-                modifier = Modifier
-                    .height(56.dp)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+    // Pull down: sync now instead of waiting for the next automatic sync
+    PullToRefreshBox(isRefreshing = refreshing, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
+        ) {
+            ScreenHeader("Grupy", onProfileClick = onOpenProfile)
+            syncError?.let {
                 Text(
-                    "Zarchiwizowane ($archivedCount)",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    if (showArchived) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 4.dp),
                 )
             }
-        }
-        if (showArchived) {
-            Spacer(Modifier.height(8.dp))
-            if (archived.isEmpty()) {
-                EmptyHint("Brak zarchiwizowanych grup.")
+            Text(
+                "Aktywne",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
+            )
+
+            if (groups == null) {
+                // Still reading the database: show nothing instead of a flash of "no groups"
+                Spacer(Modifier.height(72.dp))
+            } else if (active.isEmpty()) {
+                EmptyHint("Nie masz jeszcze żadnych grup. Utwórz pierwszą poniżej.")
             } else {
-                // Opening an archived group lets you restore it from the group menu
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    archived.forEach { group -> GroupCard(group, onClick = { onOpenGroup(group.id) }) }
+                    active.forEach { group -> GroupCard(group, onClick = { onOpenGroup(group.id) }) }
                 }
             }
-        }
 
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(
-                onClick = onNewGroup,
-                modifier = Modifier.weight(1f).height(44.dp),
-            ) {
-                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Nowa grupa")
+            Spacer(Modifier.height(8.dp))
+            OutlinedRow(modifier = Modifier.fillMaxWidth(), onClick = { showArchived = !showArchived }) {
+                Row(
+                    modifier = Modifier
+                        .height(56.dp)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Zarchiwizowane ($archivedCount)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        if (showArchived) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
-            OutlinedButton(
-                onClick = onJoinGroup,
-                modifier = Modifier.weight(1f).height(44.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
-            ) {
-                Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Dołącz z kodu")
+            if (showArchived) {
+                Spacer(Modifier.height(8.dp))
+                if (archived.isEmpty()) {
+                    EmptyHint("Brak zarchiwizowanych grup.")
+                } else {
+                    // Opening an archived group lets you restore it from the group menu
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        archived.forEach { group -> GroupCard(group, onClick = { onOpenGroup(group.id) }) }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = onNewGroup,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Nowa grupa")
+                }
+                OutlinedButton(
+                    onClick = onJoinGroup,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                ) {
+                    Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Dołącz z kodu")
+                }
             }
         }
     }
@@ -317,6 +342,7 @@ private fun JoinGroupDialog(
     onPreview: (raw: String, onPreview: (code: String, JoinPreview) -> Unit, onError: (String) -> Unit) -> Unit,
     onJoin: (code: String, claimPersonUid: String?, onError: (String) -> Unit) -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
     var raw by rememberSaveable { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -342,6 +368,17 @@ private fun JoinGroupDialog(
                             error = null
                         },
                         label = { Text("Kod grupy, np. K7MQ-2XPA") },
+                        // the whole invite message can be pasted: the code is found in it
+                        trailingIcon = {
+                            IconButton(onClick = {
+                                clipboard.getText()?.text?.takeIf { it.isNotBlank() }?.let {
+                                    raw = it
+                                    error = null
+                                }
+                            }) {
+                                Icon(Icons.Outlined.ContentPaste, contentDescription = "Wklej")
+                            }
+                        },
                         singleLine = true,
                         isError = error != null,
                         supportingText = error?.let { message -> { Text(message) } },

@@ -11,7 +11,9 @@
 .cxx/
 # scripts/uruchom-na-telefonie.ps1
 /run-phone.log
+/run-emulator.log
 /phone-log.txt
+/sprawdz-gemini.log
 /skany/
 app/schemas/com.fairshare.data.db.FairShareDatabase/1.json
 app/schemas/com.fairshare.data.db.FairShareDatabase/2.json

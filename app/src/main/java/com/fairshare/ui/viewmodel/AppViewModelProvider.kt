@@ -16,7 +16,7 @@ object AppViewModelProvider {
         initializer { DashboardViewModel(repository()) }
         initializer { AuthViewModel(sync()) }
         initializer { GroupsViewModel(repository(), application(), settings(), sync()) }
-        initializer { GroupViewModel(createSavedStateHandle(), repository()) }
+        initializer { GroupViewModel(createSavedStateHandle(), repository(), sync()) }
         initializer { AddExpenseViewModel(createSavedStateHandle(), repository(), application(), settings()) }
         initializer { ProfileViewModel(application(), repository(), settings(), sync()) }
         initializer { ScanViewModel(application(), createSavedStateHandle()) }

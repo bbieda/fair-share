@@ -364,6 +364,62 @@ function action_login(PDO $pdo, array $in): array
     return ['token' => $token, 'email' => $email, 'person' => person_json($person)];
 }
 
+/**
+ * The account password once more, before changing or deleting the account. Wrong tries are limited like at login,
+ * so a phone left unlocked cannot be used to guess it.
+ */
+function require_password(PDO $pdo, array $auth, string $password)
+{
+    $key = (string) $auth['account_id'];
+    if (rate_count($pdo, 'password_fail', $key, 15 * MINUTE_MS) >= 10) {
+        fail(429, 'Za dużo nieudanych prób, spróbuj za 15 minut');
+    }
+    $account = one($pdo, 'SELECT password_hash FROM fs_accounts WHERE id = ?', [$auth['account_id']]);
+    if ($account === null || !password_verify($password, $account['password_hash'])) {
+        rate_record($pdo, 'password_fail', $key);
+        // 403, not 401: the session is fine, only the password is wrong
+        fail(403, 'Nieprawidłowe hasło');
+    }
+}
+
+/** New password; the other phones logged in to this account are logged out, this one stays. */
+function action_change_password(PDO $pdo, array $auth, array $in): array
+{
+    $new = (string) ($in['new_password'] ?? '');
+    if (strlen($new) < 8) {
+        fail(400, 'Nowe hasło musi mieć co najmniej 8 znaków');
+    }
+    if (strlen($new) > 200) {
+        fail(400, 'Hasło jest za długie');
+    }
+    require_password($pdo, $auth, (string) ($in['password'] ?? ''));
+    $current = hash('sha256', (string) ($_SERVER['HTTP_X_FAIRSHARE_TOKEN'] ?? ''));
+    $pdo->beginTransaction();
+    q($pdo, 'UPDATE fs_accounts SET password_hash = ? WHERE id = ?',
+        [password_hash($new, PASSWORD_DEFAULT), $auth['account_id']]);
+    q($pdo, 'DELETE FROM fs_auth_tokens WHERE account_id = ? AND token_hash <> ?', [$auth['account_id'], $current]);
+    $pdo->commit();
+    return [];
+}
+
+/**
+ * Deletes the account: e-mail, password and sessions are gone. The person stays in the groups as someone without
+ * an account (name, expenses and shares), so the balances of the other members do not change; they can remove
+ * them from a group once the balance there is zero. The payment details go with the account.
+ */
+function action_delete_account(PDO $pdo, array $auth, array $in): array
+{
+    require_password($pdo, $auth, (string) ($in['password'] ?? ''));
+    $pdo->beginTransaction();
+    $version = next_version($pdo);
+    q($pdo, 'UPDATE fs_persons SET account_id = NULL, payment_details = NULL, version = ? WHERE id = ?',
+        [$version, $auth['person_id']]);
+    // the account's tokens go with it (ON DELETE CASCADE)
+    q($pdo, 'DELETE FROM fs_accounts WHERE id = ?', [$auth['account_id']]);
+    $pdo->commit();
+    return [];
+}
+
 function action_logout(PDO $pdo): array
 {
     $token = $_SERVER['HTTP_X_FAIRSHARE_TOKEN'] ?? '';
@@ -498,6 +554,42 @@ function op_add_member(PDO $pdo, string $me, array $d, int $v)
     }
 }
 
+/** What [personId] paid in a group minus their shares in it, in grosze: > 0 the others owe them. */
+function person_balance(PDO $pdo, string $groupId, string $personId): int
+{
+    $paid = one($pdo, 'SELECT COALESCE(SUM(amount), 0) AS s FROM fs_expenses WHERE group_id = ? AND payer_id = ? AND deleted = 0',
+        [$groupId, $personId]);
+    $owed = one($pdo,
+        'SELECT COALESCE(SUM(s.amount), 0) AS s FROM fs_expense_shares s INNER JOIN fs_expenses e ON e.id = s.expense_id
+         WHERE e.group_id = ? AND s.person_id = ? AND e.deleted = 0', [$groupId, $personId]);
+    return (int) $paid['s'] - (int) $owed['s'];
+}
+
+/**
+ * Takes a person out of a group; the person can be me (leaving it). Only with a zero balance in the group, so
+ * the others' balances stay as they were; their past expenses stay in the group. A removed account pulls
+ * everything again on its next sync (join_version), and a full pull takes the group off their phones.
+ * The phone sends the activity entry with it, so the entry exists only when the removal went through.
+ */
+function op_remove_member(PDO $pdo, string $me, array $d, int $v)
+{
+    $groupId = req_uuid($d, 'group_id');
+    $personId = resolve_person($pdo, $groupId, req_uuid($d, 'person_id'));
+    if (!is_member($pdo, $groupId, $personId)) {
+        return; // already out: sent again, or someone else removed them first
+    }
+    require_member($pdo, $groupId, $me);
+    if (person_balance($pdo, $groupId, $personId) !== 0) {
+        throw new Rejected('Tę osobę można usunąć z grupy dopiero, gdy jej saldo w grupie wynosi zero');
+    }
+    q($pdo, 'UPDATE fs_group_members SET deleted = 1, version = ? WHERE group_id = ? AND person_id = ?',
+        [$v, $groupId, $personId]);
+    q($pdo, 'UPDATE fs_accounts SET join_version = ? WHERE person_id = ?', [$v, $personId]);
+    $type = $personId === $me ? 'LEAVE_GROUP' : 'REMOVE_MEMBER';
+    insert_activity($pdo, req_uuid($d, 'activity_id'), $groupId, $me, $type, req_string($d, 'description', 500),
+        [$personId], req_int($d, 'created_at'), $v);
+}
+
 /** person id -> grosze, with placeholders already taken over in this group replaced by the new person. */
 function read_shares(PDO $pdo, string $groupId, array $list, string $what): array
 {
@@ -626,7 +718,10 @@ function op_update_profile(PDO $pdo, string $me, array $d, int $v)
         [req_string($d, 'name', 100), opt_string($d, 'payment_details', 500), $currency, $v, $me]);
 }
 
-/** Payment details of someone without an account (people with one set them in their own profile). */
+/**
+ * Name and/or payment details of someone without an account (people with one set them in their own profile).
+ * Only the fields present in the change are written.
+ */
 function op_update_person(PDO $pdo, string $me, array $d, int $v)
 {
     $personId = req_uuid($d, 'person_id');
@@ -635,10 +730,24 @@ function op_update_person(PDO $pdo, string $me, array $d, int $v)
         throw new Rejected('Nie znasz tej osoby z żadnej grupy');
     }
     if ($person['account_id'] !== null) {
-        throw new Rejected('Ta osoba ma konto i sama ustawia dane do spłat');
+        throw new Rejected('Ta osoba ma konto i sama ustawia swoje imię i dane do spłat');
     }
-    q($pdo, 'UPDATE fs_persons SET payment_details = ?, version = ? WHERE id = ?',
-        [opt_string($d, 'payment_details', 500), $v, $personId]);
+    $sets = [];
+    $params = [];
+    if (array_key_exists('name', $d)) {
+        $sets[] = 'name = ?';
+        $params[] = req_string($d, 'name', 100);
+    }
+    if (array_key_exists('payment_details', $d)) {
+        $sets[] = 'payment_details = ?';
+        $params[] = opt_string($d, 'payment_details', 500);
+    }
+    if (!$sets) {
+        return;
+    }
+    $params[] = $v;
+    $params[] = $personId;
+    q($pdo, 'UPDATE fs_persons SET ' . implode(', ', $sets) . ', version = ? WHERE id = ?', $params);
 }
 
 function op_add_activity(PDO $pdo, string $me, array $d, int $v)
@@ -663,6 +772,7 @@ const OPS = [
     'update_group' => 'op_update_group',
     'add_person' => 'op_add_person',
     'add_member' => 'op_add_member',
+    'remove_member' => 'op_remove_member',
     'add_expense' => 'op_add_expense',
     'delete_expense' => 'op_delete_expense',
     'update_profile' => 'op_update_profile',
@@ -1027,6 +1137,12 @@ switch ($action) {
         break;
     case 'join':
         respond(200, ['ok' => true] + action_join($pdo, authenticate($pdo), $in));
+        break;
+    case 'change_password':
+        respond(200, ['ok' => true] + action_change_password($pdo, authenticate($pdo), $in));
+        break;
+    case 'delete_account':
+        respond(200, ['ok' => true] + action_delete_account($pdo, authenticate($pdo), $in));
         break;
     default:
         fail(404, 'Nieznana akcja');
