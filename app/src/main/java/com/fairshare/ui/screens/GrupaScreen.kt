@@ -83,6 +83,7 @@ import com.fairshare.ui.components.IconTile
 import com.fairshare.ui.components.LetterAvatar
 import com.fairshare.ui.components.TextInputDialog
 import com.fairshare.data.model.InviteCodes
+import com.fairshare.data.model.ItemCategory
 import com.fairshare.ui.components.avatarColorsFor
 import com.fairshare.ui.components.categoryAvatarColors
 import com.fairshare.ui.components.categoryIcon
@@ -798,7 +799,7 @@ private fun ExpenseDetailsDialog(
                             Column {
                                 DetailLine(item.name, Money.format(item.price))
                                 Text(
-                                    item.sharedBy.orEmpty() +
+                                    listOfNotNull(ItemCategory.labelOf(item.category), item.sharedBy).joinToString(" · ") +
                                         if (item.myAmount != 0L && item.sharerCount > 1) " · twoja część ${Money.format(item.myAmount)}" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

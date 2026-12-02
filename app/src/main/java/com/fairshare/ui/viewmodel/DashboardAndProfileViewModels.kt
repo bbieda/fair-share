@@ -9,6 +9,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fairshare.data.AppSettings
 import com.fairshare.data.FairShareRepository
+import com.fairshare.data.ai.AiClient
+import com.fairshare.data.ai.Insights
 import com.fairshare.data.db.ActivityItem
 import com.fairshare.data.db.CategoryTotal
 import com.fairshare.data.db.GroupSummary
@@ -21,11 +23,13 @@ import com.fairshare.data.sync.SyncManager
 import com.fairshare.ui.ProfilePhotos
 import com.fairshare.ui.components.monthShortName
 import com.fairshare.ui.notifyIfEnabled
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
@@ -234,7 +238,40 @@ class StatystykiViewModel(
     savedStateHandle: SavedStateHandle,
     private val repository: FairShareRepository,
     private val settings: AppSettings,
+    private val insights: Insights,
 ) : ViewModel() {
+    /** Weekly spending summaries (docs/ai.md), newest first. */
+    val summaries: StateFlow<List<Insights.Summary>> = insights.all
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _summarizing = MutableStateFlow(false)
+    val summarizing: StateFlow<Boolean> = _summarizing.asStateFlow()
+
+    private val _summaryError = MutableStateFlow<String?>(null)
+    val summaryError: StateFlow<String?> = _summaryError.asStateFlow()
+
+    /** "Podsumuj teraz": the last 7 days, right away. */
+    fun summarizeNow() {
+        if (_summarizing.value) return
+        _summarizing.value = true
+        _summaryError.value = null
+        viewModelScope.launch {
+            try {
+                insights.summarizeNow()
+            } catch (e: Insights.NotPossible) {
+                _summaryError.value = e.message
+            } catch (e: AiClient.AiUnavailable) {
+                // the reason of every model (limit, timeout, HTTP error): needed to tell what went wrong
+                _summaryError.value = "Modele nie odpowiedziały: ${e.message}"
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _summaryError.value = "Nie udało się zrobić podsumowania."
+            } finally {
+                _summarizing.value = false
+            }
+        }
+    }
+
     private val month = MutableStateFlow(YearMonth.now())
     private val groupId = MutableStateFlow(savedStateHandle.get<Long>("groupId")?.takeIf { it > 0 } ?: -1L)
     private val scope = MutableStateFlow(SpendScope.MY_SHARE)

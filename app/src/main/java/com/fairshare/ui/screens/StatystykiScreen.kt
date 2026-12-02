@@ -11,16 +11,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.fairshare.data.ai.Insights
 import com.fairshare.data.db.CategoryTotal
 import com.fairshare.data.model.Money
 import com.fairshare.ui.components.AppFilterChip
@@ -48,9 +53,11 @@ import com.fairshare.ui.components.categoryChartColor
 import com.fairshare.ui.components.categoryLabel
 import com.fairshare.ui.components.monthTitle
 import com.fairshare.ui.viewmodel.AppViewModelProvider
+import com.fairshare.ui.theme.Positive
 import com.fairshare.ui.viewmodel.StatystykiViewModel
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.format.DateTimeFormatter
 
 @Composable
 fun StatystykiScreen(
@@ -58,6 +65,10 @@ fun StatystykiScreen(
     viewModel: StatystykiViewModel = viewModel(factory = AppViewModelProvider.Factory),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val summaries by viewModel.summaries.collectAsStateWithLifecycle()
+    val summarizing by viewModel.summarizing.collectAsStateWithLifecycle()
+    val summaryError by viewModel.summaryError.collectAsStateWithLifecycle()
+    var showOlderSummaries by rememberSaveable { mutableStateOf(false) }
     var monthMenu by remember { mutableStateOf(false) }
     var groupMenu by remember { mutableStateOf(false) }
     var editBudget by rememberSaveable { mutableStateOf(false) }
@@ -69,6 +80,16 @@ fun StatystykiScreen(
             .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
         ScreenHeader("Statystyki", onProfileClick = onOpenProfile)
+
+        SummaryCard(
+            latest = summaries.firstOrNull(),
+            olderCount = (summaries.size - 1).coerceAtLeast(0),
+            busy = summarizing,
+            error = summaryError,
+            onSummarize = viewModel::summarizeNow,
+            onShowOlder = { showOlderSummaries = true },
+        )
+        Spacer(Modifier.height(12.dp))
 
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -136,6 +157,24 @@ fun StatystykiScreen(
         )
     }
 
+    if (showOlderSummaries) {
+        AlertDialog(
+            onDismissRequest = { showOlderSummaries = false },
+            title = { Text("Poprzednie podsumowania") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier
+                        .heightIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    summaries.drop(1).forEach { SummaryBody(it) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showOlderSummaries = false }) { Text("Zamknij") } },
+        )
+    }
+
     if (editBudget) {
         TextInputDialog(
             title = "Miesięczny budżet",
@@ -145,6 +184,104 @@ fun StatystykiScreen(
             onDismiss = { editBudget = false },
             validate = { text -> if (text == "0" || Money.parse(text) != null) null else "Wpisz poprawną kwotę, np. 2000" },
             onConfirm = { text -> viewModel.setBudget(if (text == "0") 0L else Money.parse(text) ?: 0L) },
+        )
+    }
+}
+
+/**
+ * The weekly spending summary written by a model (docs/ai.md): the latest one, "Podsumuj teraz" for the last 7 days
+ * right away, and the older ones in a dialog.
+ */
+@Composable
+private fun SummaryCard(
+    latest: Insights.Summary?,
+    olderCount: Int,
+    busy: Boolean,
+    error: String?,
+    onSummarize: () -> Unit,
+    onShowOlder: () -> Unit,
+) {
+    SectionCard(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
+            Text(
+                "Podsumowanie tygodnia",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (latest == null) {
+                Text(
+                    "Co niedzielę wieczorem dostaniesz krótkie podsumowanie swoich wydatków z poradami, na czym można " +
+                        "zaoszczędzić. Możesz też zrobić je od razu.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 4.dp, end = 8.dp),
+                )
+            } else {
+                SummaryBody(latest)
+            }
+            error?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp, end = 8.dp),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (busy) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    Text(
+                        "Piszę podsumowanie…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 12.dp, top = 14.dp, bottom = 14.dp),
+                    )
+                } else {
+                    TextButton(onClick = onSummarize) { Text("Podsumuj teraz") }
+                }
+                Spacer(Modifier.weight(1f))
+                if (olderCount > 0) TextButton(onClick = onShowOlder) { Text("Poprzednie ($olderCount)") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SummaryBody(summary: Insights.Summary) {
+    val day = DateTimeFormatter.ofPattern("d.MM")
+    Column(Modifier.padding(end = 8.dp)) {
+        Text(
+            "${summary.from.format(day)} – ${summary.to.format(day)}" + if (summary.manual) " · na żądanie" else "",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        Text(
+            summary.title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Text(summary.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+        summary.tips.forEach { tip ->
+            Row(Modifier.padding(top = 8.dp)) {
+                Text("•", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(tip.text, style = MaterialTheme.typography.bodyMedium)
+                    tip.saving?.let {
+                        Text(
+                            "do zaoszczędzenia ok. ${Money.format(it)} tygodniowo",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Positive,
+                        )
+                    }
+                }
+            }
+        }
+        Text(
+            "Napisał model ${summary.model}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp),
         )
     }
 }

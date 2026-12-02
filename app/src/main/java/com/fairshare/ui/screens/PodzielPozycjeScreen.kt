@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +69,7 @@ import com.fairshare.ui.components.initialOf
 import com.fairshare.ui.components.plural
 import com.fairshare.ui.theme.AvatarColors
 import com.fairshare.ui.theme.Positive
+import com.fairshare.data.model.ItemCategory
 import com.fairshare.ui.viewmodel.AddExpenseViewModel
 import com.fairshare.ui.viewmodel.ItemDraft
 
@@ -118,6 +120,46 @@ fun PodzielPozycjeScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 8.dp),
                 )
+            }
+
+            // Names tidied by the item-name model after the scan (docs/ai.md)
+            when {
+                vm.polishing -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 12.dp),
+                ) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    Text(
+                        "Porządkuję nazwy pozycji…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                }
+                vm.polishNote != null -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 12.dp),
+                ) {
+                    Text(
+                        vm.polishNote.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = vm::retryPolish) { Text("Spróbuj ponownie") }
+                }
+                vm.anyPolished -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    Text(
+                        "Nazwy uporządkowane automatycznie.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = vm::restoreRawNames) { Text("Przywróć z paragonu") }
+                }
             }
 
             vm.itemsGap?.let { gap ->
@@ -264,6 +306,21 @@ private fun ItemCard(
                         modifier = Modifier.size(18.dp),
                     )
                 }
+            }
+            // category from the item-name model, and the line as printed when the name was changed
+            val caption = listOfNotNull(
+                ItemCategory.labelOf(item.category),
+                item.rawName?.takeIf { it != item.name }?.let { "na paragonie: $it" },
+            ).joinToString(" · ")
+            if (caption.isNotEmpty()) {
+                Text(
+                    caption,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(end = 12.dp, bottom = 4.dp),
+                )
             }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),

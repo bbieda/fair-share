@@ -22,6 +22,10 @@ android {
         // The call goes through our server (api.php?action=gemini), which holds the key: no key is ever built into
         // the APK, because anyone with the APK could unpack it. These models must be allowed in the server config.
         buildConfigField("String", "GEMINI_MODELS", "\"gemini-3.5-flash-lite,gemini-3.1-flash-lite\"")
+        // Item names after a scan (docs/ai.md): text only, a free Gemma model; the next one when the first fails.
+        buildConfigField("String", "POLISH_MODELS", "\"gemma-4-26b-a4b-it,gemma-4-31b-it,gemini-3.5-flash-lite,gemini-3.1-flash-lite\"")
+        // Weekly spending summary: free-tier models of the server's key, tried in this order.
+        buildConfigField("String", "INSIGHTS_MODELS", "\"gemini-4-hydrogen,gemini-3.8-flash,gemma-4-31b-it,gemini-3.5-flash-lite\"")
         // Cloud sync: address of server/api/api.php (docs/chmura.md). Set fairshare.apiUrl in gradle.properties
         // (shared by the team) or in local.properties (your own test server); empty = the app cannot log in.
         buildConfigField("String", "API_BASE_URL", "\"${apiBaseUrl()}\"")

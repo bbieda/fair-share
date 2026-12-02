@@ -85,6 +85,25 @@ data class ExpenseItemRow(
     val sharerCount: Int,
     /** The phone owner's part of this item (0 when they do not share it). */
     val myAmount: Long,
+    /** [com.fairshare.data.model.ItemCategory] key, null when unknown. */
+    val category: String? = null,
+)
+
+/** My part of the receipt items with one name in a period, for the spending summary. */
+data class ItemTotal(
+    val name: String,
+    val category: String?,
+    val total: Long,
+    /** How many times it was bought. */
+    val count: Int,
+)
+
+/** Spending of one group in a period and my share of it, for the spending summary. */
+data class GroupTotal(
+    val groupName: String,
+    val total: Long,
+    val mine: Long,
+    val count: Int,
 )
 
 /**

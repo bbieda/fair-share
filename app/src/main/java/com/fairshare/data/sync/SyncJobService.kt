@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import com.fairshare.FairShareApplication
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,10 +25,16 @@ class SyncJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onStartJob(params: JobParameters): Boolean {
-        val sync = (application as FairShareApplication).sync
+        val app = application as FairShareApplication
         scope.launch {
             try {
-                sync.syncNow()
+                app.sync.syncNow()
+                // once a week, Sunday evening: the spending summary with a notification (docs/ai.md)
+                try {
+                    app.insights.runWeeklyIfDue()
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                }
             } finally {
                 // periodic: the next run is planned anyway, no retry needed when offline
                 jobFinished(params, false)

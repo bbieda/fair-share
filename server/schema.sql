@@ -117,6 +117,8 @@ CREATE TABLE fs_expense_items (
     name VARCHAR(200) NOT NULL,
     price BIGINT NOT NULL,
     position INT NOT NULL,
+    -- product category given by the item-name model (docs/ai.md), e.g. NABIAL; NULL for items typed by hand
+    category VARCHAR(40) NULL,
     KEY ix_items_expense (expense_id),
     CONSTRAINT fk_items_expense FOREIGN KEY (expense_id) REFERENCES fs_expenses (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

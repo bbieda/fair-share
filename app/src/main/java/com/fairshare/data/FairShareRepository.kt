@@ -45,7 +45,13 @@ import kotlin.math.abs
  * One receipt item of an expense split by items: [shares] says who pays how much of it (user id -> grosze),
  * and sums to [price]. See [com.fairshare.data.model.ItemSplit].
  */
-data class ExpenseItemInput(val name: String, val price: Long, val shares: Map<Long, Long>)
+data class ExpenseItemInput(
+    val name: String,
+    val price: Long,
+    val shares: Map<Long, Long>,
+    /** [com.fairshare.data.model.ItemCategory] key from the item-name model, null when not known. */
+    val category: String? = null,
+)
 
 /** Who pays whom in one group after simplifying its debts; the same plan on every phone of the group. */
 fun List<MemberBalance>.simplifiedTransfers(): List<Transfer> =
@@ -368,7 +374,13 @@ class FairShareRepository(
             val itemNames = items.map { it.name.trim().ifEmpty { "Pozycja" } }
             items.forEachIndexed { position, item ->
                 val itemId = expenses.insertItem(
-                    ExpenseItemEntity(expenseId = expenseId, name = itemNames[position], price = item.price, position = position)
+                    ExpenseItemEntity(
+                        expenseId = expenseId,
+                        name = itemNames[position],
+                        price = item.price,
+                        position = position,
+                        category = item.category,
+                    )
                 )
                 expenses.insertItemShares(
                     item.shares.map { (userId, part) -> ExpenseItemShareEntity(itemId = itemId, userId = userId, amount = part) }
@@ -395,6 +407,7 @@ class FairShareRepository(
                             "name" to itemNames[position],
                             "price" to items[position].price,
                             "position" to position,
+                            "category" to items[position].category,
                             "shares" to sharesJson(items[position].shares),
                         )
                     },

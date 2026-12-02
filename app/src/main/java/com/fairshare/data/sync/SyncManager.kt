@@ -332,7 +332,13 @@ class SyncManager(
             for (i in 0 until items.length()) {
                 val item = items.getJSONObject(i)
                 val itemId = expenses.insertItem(
-                    ExpenseItemEntity(expenseId = expenseId, name = item.getString("name"), price = item.getLong("price"), position = item.getInt("position"))
+                    ExpenseItemEntity(
+                        expenseId = expenseId,
+                        name = item.getString("name"),
+                        price = item.getLong("price"),
+                        position = item.getInt("position"),
+                        category = item.stringOrNull("category"),
+                    )
                 )
                 expenses.insertItemShares(itemShares[i]!!.map { (userId, amount) -> ExpenseItemShareEntity(itemId, userId, amount) })
             }

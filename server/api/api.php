@@ -236,12 +236,21 @@ function rate_count(PDO $pdo, string $kind, string $key, int $windowMs): int
         [$kind, $key, now_ms() - $windowMs])['n'];
 }
 
-function rate_record(PDO $pdo, string $kind, string $key)
+/** Returns the event's time, for [rate_forget]. */
+function rate_record(PDO $pdo, string $kind, string $key, ?int $at = null): int
 {
-    q($pdo, 'INSERT INTO fs_rate_events (kind, rkey, at) VALUES (?, ?, ?)', [$kind, $key, now_ms()]);
+    $at = $at ?? now_ms();
+    q($pdo, 'INSERT INTO fs_rate_events (kind, rkey, at) VALUES (?, ?, ?)', [$kind, $key, $at]);
     if (random_int(1, 50) === 1) {
         q($pdo, 'DELETE FROM fs_rate_events WHERE at < ?', [now_ms() - 2 * DAY_MS]);
     }
+    return $at;
+}
+
+/** Takes back one event of [rate_record] (it did not use anything up). */
+function rate_forget(PDO $pdo, string $kind, string $key, int $at)
+{
+    q($pdo, 'DELETE FROM fs_rate_events WHERE kind = ? AND rkey = ? AND at = ? LIMIT 1', [$kind, $key, $at]);
 }
 
 function client_ip(): string
@@ -665,7 +674,8 @@ function op_add_expense(PDO $pdo, string $me, array $d, int $v)
             foreach ($itemShares as $person => $part) {
                 $perPerson[$person] = ($perPerson[$person] ?? 0) + $part;
             }
-            $parsedItems[] = [req_string($item, 'name', 200, true) ?: 'Pozycja', $price, req_int($item, 'position'), $itemShares];
+            $parsedItems[] = [req_string($item, 'name', 200, true) ?: 'Pozycja', $price, req_int($item, 'position'), $itemShares,
+                opt_string($item, 'category', 40)];
         }
         $perPerson = array_filter($perPerson, function ($x) { return $x !== 0; });
         ksort($perPerson);
@@ -683,8 +693,9 @@ function op_add_expense(PDO $pdo, string $me, array $d, int $v)
     foreach ($shares as $person => $part) {
         q($pdo, 'INSERT INTO fs_expense_shares (expense_id, person_id, amount) VALUES (?, ?, ?)', [$id, (string) $person, $part]);
     }
-    foreach ($parsedItems as list($name, $price, $position, $itemShares)) {
-        q($pdo, 'INSERT INTO fs_expense_items (expense_id, name, price, position) VALUES (?, ?, ?, ?)', [$id, $name, $price, $position]);
+    foreach ($parsedItems as list($name, $price, $position, $itemShares, $itemCategory)) {
+        q($pdo, 'INSERT INTO fs_expense_items (expense_id, name, price, position, category) VALUES (?, ?, ?, ?, ?)',
+            [$id, $name, $price, $position, $itemCategory]);
         $itemId = (int) $pdo->lastInsertId();
         foreach ($itemShares as $person => $part) {
             q($pdo, 'INSERT INTO fs_expense_item_shares (item_id, person_id, amount) VALUES (?, ?, ?)', [$itemId, (string) $person, $part]);
@@ -891,6 +902,7 @@ function action_pull(PDO $pdo, array $auth, array $in): array
                 'name' => $i['name'],
                 'price' => (int) $i['price'],
                 'position' => (int) $i['position'],
+                'category' => $i['category'],
                 'shares' => $itemShares[(int) $i['id']] ?? [],
             ];
         }
@@ -1028,21 +1040,46 @@ function action_join(PDO $pdo, array $auth, array $in): array
     return ['group_id' => $groupId];
 }
 
-// ---------- Gemini proxy (receipt scanner) ----------
+// ---------- Gemini proxy (receipt scanner, item names, spending summaries) ----------
 
 /**
- * Forwards one generateContent request of the receipt scanner to Google Gemini. The API key stays here, in the
- * server config: an APK can be unpacked, so a key inside the app is a key anyone with the APK can use.
- * Only logged-in accounts, only the configured models, and a daily limit per account and for the whole server,
- * because anyone can create an account. Answers {status, response}: Google's HTTP status and body, unchanged.
+ * What the app may ask a model for, and with which models and daily limits (per account and for the whole server).
+ * The models are the free-tier ones of the project's key; a config entry (e.g. 'polish_models') replaces a default.
+ * Limits stay below Google's free requests per day, so the server says "try tomorrow" before Google does.
+ */
+const AI_PURPOSES = [
+    // reading a receipt photo when the rules' sum does not match
+    'scan' => ['models' => ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'], 'config' => 'gemini_models',
+               'account' => 60, 'global' => 300, 'max_ms' => 30000, 'kind' => 'gemini',
+               'label' => 'skanów z AI'],
+    // tidying the names of a receipt's items and giving each a category (text only, after the scan)
+    // (flash-lite only when both Gemma models are busy)
+    'polish' => ['models' => ['gemma-4-26b-a4b-it', 'gemma-4-31b-it', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+                 'config' => 'polish_models',
+                 'account' => 150, 'global' => 3000, 'max_ms' => 30000, 'kind' => 'ai_polish',
+                 'label' => 'porządkowania nazw'],
+    // the weekly spending summary with tips (and the "Podsumuj teraz" button)
+    'insights' => ['models' => ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemma-4-31b-it', 'gemini-3.5-flash-lite'],
+                   'config' => 'insights_models',
+                   'account' => 12, 'global' => 60, 'max_ms' => 55000, 'kind' => 'ai_insights',
+                   'label' => 'podsumowań'],
+];
+
+/**
+ * Forwards one generateContent request of the app to the Gemini API (Gemini and Gemma models) for one of the
+ * [AI_PURPOSES]. The API key stays here, in the server config: an APK can be unpacked, so a key inside the app is
+ * a key anyone with the APK can use. Only logged-in accounts, only the purpose's models, and daily limits per
+ * account and for the whole server, because anyone can create an account. Answers {status, response}: Google's
+ * HTTP status and body, unchanged.
  */
 function action_gemini(PDO $pdo, array $auth, array $in, array $config): array
 {
-    $key = (string) ($config['gemini_api_key'] ?? '');
-    if ($key === '') {
-        fail(503, 'Skanowanie z AI nie jest włączone na serwerze');
+    $purposeName = $in['purpose'] ?? 'scan';
+    $purpose = is_string($purposeName) ? (AI_PURPOSES[$purposeName] ?? null) : null;
+    if ($purpose === null) {
+        fail(400, 'Nieznany rodzaj zapytania do AI');
     }
-    $models = $config['gemini_models'] ?? ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+    $models = $config[$purpose['config']] ?? $purpose['models'];
     $model = $in['model'] ?? null;
     if (!is_string($model) || !in_array($model, $models, true)) {
         fail(400, 'Ten model nie jest dostępny');
@@ -1051,20 +1088,77 @@ function action_gemini(PDO $pdo, array $auth, array $in, array $config): array
     if (!is_string($request) || !is_array(json_decode($request, true))) {
         fail(400, 'Niepoprawne zapytanie do Gemini');
     }
+    $key = (string) ($config['gemini_api_key'] ?? '');
+    if ($key === '') {
+        fail(503, 'AI nie jest włączone na serwerze');
+    }
     $timeoutMs = $in['timeout_ms'] ?? 20000;
-    $timeoutMs = is_int($timeoutMs) ? max(2000, min(30000, $timeoutMs)) : 20000;
+    $timeoutMs = is_int($timeoutMs) ? max(2000, min($purpose['max_ms'], $timeoutMs)) : 20000;
 
     $account = (string) $auth['account_id'];
-    if (rate_count($pdo, 'gemini', $account, DAY_MS) >= (int) ($config['gemini_daily_limit'] ?? 60)) {
-        fail(429, 'Dzienny limit skanów z AI na tym koncie się skończył, spróbuj jutro');
+    $kind = $purpose['kind'];
+    $limitPrefix = $purposeName === 'scan' ? 'gemini' : 'ai_' . $purposeName;
+    if (rate_count($pdo, $kind, $account, DAY_MS) >= (int) ($config[$limitPrefix . '_daily_limit'] ?? $purpose['account'])) {
+        fail(429, 'Dzienny limit ' . $purpose['label'] . ' na tym koncie się skończył, spróbuj jutro');
     }
-    if (rate_count($pdo, 'gemini', '*', DAY_MS) >= (int) ($config['gemini_global_daily_limit'] ?? 300)) {
-        fail(429, 'Dzienny limit skanów z AI na serwerze się skończył, spróbuj jutro');
+    if (rate_count($pdo, $kind, '*', DAY_MS) >= (int) ($config[$limitPrefix . '_global_daily_limit'] ?? $purpose['global'])) {
+        fail(429, 'Dzienny limit ' . $purpose['label'] . ' na serwerze się skończył, spróbuj jutro');
     }
-    rate_record($pdo, 'gemini', $account);
-    rate_record($pdo, 'gemini', '*');
+    $recordedAt = rate_record($pdo, $kind, $account);
+    rate_record($pdo, $kind, '*', $recordedAt);
 
-    $curl = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . rawurlencode($model) . ':generateContent');
+    $url = rtrim((string) ($config['gemini_base_url'] ?? 'https://generativelanguage.googleapis.com'), '/')
+        . '/v1beta/models/' . rawurlencode($model) . ':generateContent';
+    // Google now and then refuses one of the server's addresses as an "unsupported location" (alwaysdata's IPv6 in
+    // November 2026, its IPv4 in December), more often on the free tier: then the other address is tried too, and
+    // the one that worked is asked first next time. 'gemini_ip' => 'v4' or 'v6' in the config fixes the order.
+    $ipFile = sys_get_temp_dir() . '/fairshare-gemini-ip-' . substr(md5(__FILE__), 0, 8);
+    $first = $config['gemini_ip'] ?? (trim((string) @file_get_contents($ipFile)) ?: 'v4');
+    $order = $first === 'v6' ? [CURL_IPRESOLVE_V6, CURL_IPRESOLVE_V4] : [CURL_IPRESOLVE_V4, CURL_IPRESOLVE_V6];
+    $names = [CURL_IPRESOLVE_V4 => 'v4', CURL_IPRESOLVE_V6 => 'v6'];
+    $started = now_ms();
+    list($body, $status, $error) = google_call($url, $key, $request, $timeoutMs, $order[0]);
+    // also when the first address has no connection at all (a remembered address can stop working)
+    if (location_refused($status, $body) || ($status === 0 && $error !== CURLE_OPERATION_TIMEDOUT)) {
+        $second = google_call($url, $key, $request, max(2000, $timeoutMs - (now_ms() - $started)), $order[1]);
+        error_log(sprintf('FairShare AI %s %s: IP%s %s, przez IP%s: %s', $purposeName, $model, $names[$order[0]],
+            $status ? 'odrzucony przez Google (lokalizacja)' : 'bez połączenia (curl ' . $error . ')', $names[$order[1]],
+            $second[1] ? 'HTTP ' . $second[1] : 'brak odpowiedzi, curl ' . $second[2]));
+        if ($second[1] !== 0 && !location_refused($second[1], $second[0]) && !isset($config['gemini_ip'])) {
+            @file_put_contents($ipFile, $names[$order[1]]);
+        }
+        // An answer over the other address counts, and so does its timeout (Google is slow, not refusing: the
+        // phone tries the next model). No connection at all over it: Google's first answer says what is wrong.
+        if ($second[1] !== 0 || $second[2] === CURLE_OPERATION_TIMEDOUT) {
+            list($body, $status, $error) = $second;
+        }
+    }
+    if ($status === 0 || $status >= 500) {
+        // Google did not do the work (busy, down, no answer): it does not count towards our daily limits
+        rate_forget($pdo, $kind, $account, $recordedAt);
+        rate_forget($pdo, $kind, '*', $recordedAt);
+    }
+    if ($status !== 200) {
+        // only the status and Google's message, never the request (it holds receipt items): ~/admin/logs/php/php.log
+        $decoded = is_string($body) ? json_decode($body, true) : null;
+        $googleMessage = is_array($decoded) ? (string) ($decoded['error']['message'] ?? '') : '';
+        if ($status === 0) {
+            $googleMessage = 'brak odpowiedzi, curl ' . $error;
+        }
+        error_log(sprintf('FairShare AI %s %s: HTTP %d %s', $purposeName, $model, $status, substr($googleMessage, 0, 200)));
+    }
+    if ($body === false || $status === 0) {
+        // the phone treats 5xx as "this model is unavailable" and tries the next one
+        $message = $error === CURLE_OPERATION_TIMEDOUT ? 'Gemini nie odpowiedziało na czas' : 'Brak połączenia z Gemini';
+        return ['status' => 504, 'response' => json_encode(['error' => ['message' => $message]], JSON_UNESCAPED_UNICODE)];
+    }
+    return ['status' => $status, 'response' => (string) $body];
+}
+
+/** One generateContent call to Google over IPv4 or IPv6: [body or false, HTTP status (0 = no answer), curl error]. */
+function google_call(string $url, string $key, string $request, int $timeoutMs, int $ipResolve): array
+{
+    $curl = curl_init($url);
     curl_setopt_array($curl, [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => $request,
@@ -1072,19 +1166,19 @@ function action_gemini(PDO $pdo, array $auth, array $in, array $config): array
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_CONNECTTIMEOUT_MS => 10000,
         CURLOPT_TIMEOUT_MS => $timeoutMs,
-        // alwaysdata's IPv6 address is refused by Google ("User location is not supported"); IPv4 works
-        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+        CURLOPT_IPRESOLVE => $ipResolve,
     ]);
     $body = curl_exec($curl);
     $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
     $error = curl_errno($curl);
     curl_close($curl);
-    if ($body === false || $status === 0) {
-        // the phone treats 5xx as "this model is unavailable" and tries the next one
-        $message = $error === CURLE_OPERATION_TIMEDOUT ? 'Gemini nie odpowiedziało na czas' : 'Brak połączenia z Gemini';
-        return ['status' => 504, 'response' => json_encode(['error' => ['message' => $message]], JSON_UNESCAPED_UNICODE)];
-    }
-    return ['status' => $status, 'response' => (string) $body];
+    return [$body, $status, $error];
+}
+
+/** Google refused the server's address ("User location is not supported"), not the request itself. */
+function location_refused(int $status, $body): bool
+{
+    return $status === 400 && is_string($body) && strpos($body, 'User location is not supported') !== false;
 }
 
 // ---------- routing ----------
