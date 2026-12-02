@@ -54,7 +54,9 @@ ma `chmod 600` i nie czyta go nikt inny. HTTPS dla `*.alwaysdata.net` jest wbudo
    ssh ad-fs "mkdir -p ~/www/fairshare && : > ~/www/fairshare/index.html"
    ssh ad-fs "cat > ~/www/fairshare/api.php" < server/api/api.php
    ```
-   `api.php` szuka `fairshare-config.php` dwa katalogi wyżej, czyli w `~`.
+   `api.php` szuka `fairshare-config.php` dwa katalogi wyżej, czyli w `~`. Jeśli aktualizacja ma nową migrację
+   w `server/migrations/` (np. `002_item_categories.sql`), uruchom ją **przed** wgraniem `api.php`:
+   `ssh ad-fs mysql < server/migrations/002_item_categories.sql`.
 6. **Test:** `curl "https://fairshareapp.alwaysdata.net/fairshare/api.php?action=ping"` zwraca
    `{"ok":true,"service":"fairshare","tables":13}`. Błędy PHP są w `~/admin/logs/php/php.log`.
 

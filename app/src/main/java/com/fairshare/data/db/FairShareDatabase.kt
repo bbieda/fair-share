@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
  * Local copy of the user's data on the server (docs/chmura.md), plus the queue of changes not sent yet.
@@ -21,8 +23,10 @@ import androidx.room.RoomDatabase
         ExpenseItemEntity::class,
         ExpenseItemShareEntity::class,
         PendingOpEntity::class,
+        ItemNameEntity::class,
+        InsightEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 abstract class FairShareDatabase : RoomDatabase() {
@@ -31,6 +35,8 @@ abstract class FairShareDatabase : RoomDatabase() {
     abstract fun expenseDao(): ExpenseDao
     abstract fun activityLogDao(): ActivityLogDao
     abstract fun pendingOpDao(): PendingOpDao
+    abstract fun itemNameDao(): ItemNameDao
+    abstract fun insightDao(): InsightDao
 
     companion object {
         /** File name of the SQLite database: /data/data/com.fairshare/databases/fairshare.db */
@@ -40,6 +46,24 @@ abstract class FairShareDatabase : RoomDatabase() {
             Room.databaseBuilder(context.applicationContext, FairShareDatabase::class.java, FILE_NAME)
                 // Up to version 5 the data was local only; it is not carried over to the server
                 .fallbackToDestructiveMigrationFrom(1, 2, 3, 4, 5)
+                .addMigrations(MIGRATION_6_7)
                 .build()
+
+        /** 7: product category of receipt items, the dictionary of item names and the spending summaries (docs/ai.md). */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `expense_items` ADD COLUMN `category` TEXT")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `item_names` (`store` TEXT NOT NULL, `raw` TEXT NOT NULL, " +
+                        "`name` TEXT NOT NULL, `category` TEXT, `fromUser` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`store`, `raw`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `insights` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `periodStart` INTEGER NOT NULL, `periodEnd` INTEGER NOT NULL, " +
+                        "`title` TEXT NOT NULL, `body` TEXT NOT NULL, `model` TEXT NOT NULL, `manual` INTEGER NOT NULL)"
+                )
+            }
+        }
     }
 }

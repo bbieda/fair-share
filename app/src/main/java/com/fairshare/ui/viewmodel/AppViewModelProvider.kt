@@ -17,17 +17,19 @@ object AppViewModelProvider {
         initializer { AuthViewModel(sync()) }
         initializer { GroupsViewModel(repository(), application(), settings(), sync()) }
         initializer { GroupViewModel(createSavedStateHandle(), repository(), sync()) }
-        initializer { AddExpenseViewModel(createSavedStateHandle(), repository(), application(), settings()) }
+        initializer { AddExpenseViewModel(createSavedStateHandle(), repository(), application(), settings(), fairShare().itemPolisher) }
         initializer { ProfileViewModel(application(), repository(), settings(), sync()) }
         initializer { ScanViewModel(application(), createSavedStateHandle()) }
         initializer { RozliczViewModel(application(), repository(), settings()) }
-        initializer { StatystykiViewModel(createSavedStateHandle(), repository(), settings()) }
+        initializer { StatystykiViewModel(createSavedStateHandle(), repository(), settings(), fairShare().insights) }
         initializer { AktywnoscViewModel(repository()) }
     }
 }
 
 private fun CreationExtras.application(): Application =
     this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY] as Application
+
+private fun CreationExtras.fairShare(): FairShareApplication = application() as FairShareApplication
 
 private fun CreationExtras.repository(): FairShareRepository = (application() as FairShareApplication).repository
 

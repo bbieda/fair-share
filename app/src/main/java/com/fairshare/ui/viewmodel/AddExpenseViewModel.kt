@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.fairshare.data.AppSettings
 import com.fairshare.data.ExpenseItemInput
 import com.fairshare.data.FairShareRepository
+import com.fairshare.data.ai.ItemPolisher
 import com.fairshare.data.db.GroupSummary
 import com.fairshare.data.db.UserEntity
 import com.fairshare.data.model.ExpenseCategory
@@ -17,7 +18,9 @@ import com.fairshare.data.model.ItemSplit
 import com.fairshare.data.model.Money
 import com.fairshare.scanner.ScannedReceipt
 import com.fairshare.ui.notifyIfEnabled
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -36,6 +39,10 @@ data class ItemDraft(
     /** Grosze; negative for a discount line. */
     val price: Long,
     val sharedBy: Set<Long>,
+    /** The line as read from the receipt; null for an item typed by hand. */
+    val rawName: String? = null,
+    /** [com.fairshare.data.model.ItemCategory] key from the item-name model, null when not known. */
+    val category: String? = null,
 )
 
 /** "Nowy wydatek" form. Field values live here so they survive rotation. */
@@ -45,6 +52,8 @@ class AddExpenseViewModel(
     private val repository: FairShareRepository,
     private val app: Application,
     private val settings: AppSettings,
+    /** Tidies scanned item names and gives them categories (docs/ai.md). */
+    private val polisher: ItemPolisher,
 ) : ViewModel() {
 
     private val initialGroupId: Long? = savedStateHandle.get<Long>(GROUP_ID_ARG)?.takeIf { it > 0 }
@@ -77,6 +86,17 @@ class AddExpenseViewModel(
     /** Amount to pay printed on the scanned receipt, to warn when the items do not add up to it. */
     var receiptTotal by mutableStateOf<Long?>(null); private set
     private var nextItemKey = 1L
+
+    /** The item-name model is working on the scanned items (they keep the names read until it answers). */
+    var polishing by mutableStateOf(false); private set
+    /** Why the names stayed as read (shown in "Podziel pozycje"); null when all went well. */
+    var polishNote by mutableStateOf<String?>(null); private set
+    /** Store of the scanned receipt: the dictionary of names is per store. */
+    private var scanStore: String? = null
+    private var polishJob: Job? = null
+
+    /** Some scanned items have a tidied name: "Przywróć z paragonu" brings back what the receipt says. */
+    val anyPolished: Boolean get() = items.any { it.rawName != null && it.name != it.rawName }
 
     var error by mutableStateOf<String?>(null); private set
     var saving by mutableStateOf(false); private set
@@ -198,9 +218,61 @@ class AddExpenseViewModel(
             items = items + ItemDraft(nextItemKey++, cleanName, price, members.map { it.id }.toSet())
             itemsChanged()
         } else {
+            val before = items.firstOrNull { it.key == itemKey }
             updateItem(itemKey) { it.copy(name = cleanName, price = price) }
+            // a scanned line renamed by hand: the next receipt from this store gets the same name
+            val raw = before?.rawName
+            if (before != null && raw != null && cleanName != before.name) {
+                val store = scanStore
+                viewModelScope.launch {
+                    try {
+                        polisher.remember(store, raw, cleanName, before.category)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                    }
+                }
+            }
         }
         return null
+    }
+
+    /** Brings back the names as read from the receipt (the categories stay). */
+    /** "Spróbuj ponownie" after a failed tidying (models busy): names the user changed meanwhile stay. */
+    fun retryPolish() = polishItems()
+
+    fun restoreRawNames() {
+        items = items.map { item -> item.rawName?.let { item.copy(name = it) } ?: item }
+        polishNote = null
+    }
+
+    /**
+     * Sends the scanned items' names to the item-name model in the background; the form can be used meanwhile.
+     * An item whose name the user changed in the meantime keeps it.
+     */
+    private fun polishItems() {
+        val scanned = items.filter { it.rawName != null }
+        polishJob?.cancel()
+        if (scanned.isEmpty()) return
+        polishing = true
+        polishNote = null
+        polishJob = viewModelScope.launch {
+            val named = try {
+                polisher.polish(scanStore, scanned.map { it.rawName.orEmpty() to it.price })
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                polishNote = "Nazwy zostały takie jak na paragonie. ${e.message.orEmpty().take(300)}"
+                null
+            } finally {
+                polishing = false
+            }
+            if (named == null) return@launch
+            val byKey = scanned.map { it.key }.zip(named).toMap()
+            items = items.map { item ->
+                val result = byKey[item.key] ?: return@map item
+                if (item.name != item.rawName) item.copy(category = item.category ?: result.category)
+                else item.copy(name = result.name, category = result.category)
+            }
+        }
     }
 
     fun removeItem(itemKey: Long) {
@@ -267,7 +339,8 @@ class AddExpenseViewModel(
         val total = receipt.totalGrosze ?: scanned.sumOf { it.priceGrosze }
         if (total <= 0) return
         val everyone = members.map { it.id }.toSet()
-        items = scanned.map { ItemDraft(nextItemKey++, it.name, it.priceGrosze, everyone) }
+        items = scanned.map { ItemDraft(nextItemKey++, it.name, it.priceGrosze, everyone, rawName = it.name) }
+        scanStore = receipt.store
         receiptTotal = total
         amount = Money.formatInput(total)
         if (description.isBlank()) description = receipt.store?.takeIf { it.isNotBlank() } ?: "Zakupy"
@@ -280,6 +353,7 @@ class AddExpenseViewModel(
         }
         if (splitMode == SplitMode.CUSTOM) prefillCustomShares()
         error = null
+        polishItems()
     }
 
     private fun onMembersLoaded(groupId: Long?, list: List<UserEntity>) {
@@ -313,7 +387,7 @@ class AddExpenseViewModel(
         val shares = (if (byItems) resolveItemShares(value) else resolveShares(value)) ?: return
         val itemInputs = if (byItems) {
             val perItem = itemSplit.perItem
-            items.mapIndexed { index, item -> ExpenseItemInput(item.name, item.price, perItem[index]) }
+            items.mapIndexed { index, item -> ExpenseItemInput(item.name, item.price, perItem[index], item.category) }
         } else {
             emptyList()
         }

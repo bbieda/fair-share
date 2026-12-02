@@ -204,7 +204,7 @@ interface ExpenseDao {
     /** Receipt items of one expense in receipt order, with who shares each. */
     @Query(
         """
-        SELECT i.id AS id, i.name AS name, i.price AS price,
+        SELECT i.id AS id, i.name AS name, i.price AS price, i.category AS category,
             (SELECT GROUP_CONCAT(CASE WHEN u.isMe = 1 THEN 'Ty' ELSE u.name END, ', ')
                 FROM expense_item_shares x
                 INNER JOIN users u ON u.id = x.userId
@@ -276,6 +276,73 @@ interface ExpenseDao {
     )
     fun observeMyCategoryTotals(meId: Long, fromDay: Long, toDay: Long, groupId: Long): Flow<List<CategoryTotal>>
 
+    // ---- for the spending summary (docs/ai.md); all of them: my part, spending only, days in [fromDay, toDay] ----
+
+    @Query(
+        """
+        SELECT e.category AS category, SUM(s.amount) AS total
+        FROM expense_shares s
+        INNER JOIN expenses e ON e.id = s.expenseId
+        WHERE s.userId = :meId AND e.isSettlement = 0 AND e.date BETWEEN :fromDay AND :toDay
+        GROUP BY e.category
+        ORDER BY total DESC
+        """
+    )
+    suspend fun getMyCategoryTotals(meId: Long, fromDay: Long, toDay: Long): List<CategoryTotal>
+
+    /** How many expenses I have a part in. */
+    @Query(
+        """
+        SELECT COUNT(*) FROM expense_shares s
+        INNER JOIN expenses e ON e.id = s.expenseId
+        WHERE s.userId = :meId AND e.isSettlement = 0 AND e.date BETWEEN :fromDay AND :toDay
+        """
+    )
+    suspend fun getMyExpenseCount(meId: Long, fromDay: Long, toDay: Long): Int
+
+    /** Receipt items by product category (from the item-name model; null = not known). */
+    @Query(
+        """
+        SELECT i.category AS category, SUM(x.amount) AS total
+        FROM expense_item_shares x
+        INNER JOIN expense_items i ON i.id = x.itemId
+        INNER JOIN expenses e ON e.id = i.expenseId
+        WHERE x.userId = :meId AND e.isSettlement = 0 AND e.date BETWEEN :fromDay AND :toDay
+        GROUP BY i.category
+        ORDER BY total DESC
+        """
+    )
+    suspend fun getMyItemCategoryTotals(meId: Long, fromDay: Long, toDay: Long): List<CategoryTotal>
+
+    /** Receipt items by name, what I spent most on first. */
+    @Query(
+        """
+        SELECT i.name AS name, i.category AS category, SUM(x.amount) AS total, COUNT(*) AS count
+        FROM expense_item_shares x
+        INNER JOIN expense_items i ON i.id = x.itemId
+        INNER JOIN expenses e ON e.id = i.expenseId
+        WHERE x.userId = :meId AND e.isSettlement = 0 AND e.date BETWEEN :fromDay AND :toDay
+        GROUP BY i.name, i.category
+        ORDER BY total DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getMyItemTotals(meId: Long, fromDay: Long, toDay: Long, limit: Int): List<ItemTotal>
+
+    /** Every group's spending and my share of it. */
+    @Query(
+        """
+        SELECT g.name AS groupName, SUM(e.amount) AS total, COUNT(*) AS count,
+            COALESCE(SUM((SELECT s.amount FROM expense_shares s WHERE s.expenseId = e.id AND s.userId = :meId)), 0) AS mine
+        FROM expenses e
+        INNER JOIN friend_groups g ON g.id = e.groupId
+        WHERE e.isSettlement = 0 AND e.date BETWEEN :fromDay AND :toDay
+        GROUP BY g.id
+        ORDER BY total DESC
+        """
+    )
+    suspend fun getGroupTotals(meId: Long, fromDay: Long, toDay: Long): List<GroupTotal>
+
     @Query(
         """
         SELECT e.category AS category, SUM(e.amount) AS total
@@ -330,6 +397,35 @@ interface ExpenseDao {
         """
     )
     suspend fun exportRows(): List<ExpenseExportRow>
+}
+
+@Dao
+interface ItemNameDao {
+    @Query("SELECT * FROM item_names WHERE store = :store AND raw = :raw")
+    suspend fun get(store: String, raw: String): ItemNameEntity?
+
+    /** The same receipt line from any store, the user's own names and the newest first. */
+    @Query("SELECT * FROM item_names WHERE raw = :raw ORDER BY fromUser DESC, updatedAt DESC LIMIT 1")
+    suspend fun getFromAnyStore(raw: String): ItemNameEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: ItemNameEntity)
+}
+
+@Dao
+interface InsightDao {
+    @Insert
+    suspend fun insert(insight: InsightEntity): Long
+
+    @Query("SELECT * FROM insights ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<InsightEntity>>
+
+    /** When the last weekly (not "Podsumuj teraz") summary was written; null before the first one. */
+    @Query("SELECT MAX(createdAt) FROM insights WHERE manual = 0")
+    suspend fun lastAutomaticAt(): Long?
+
+    @Query("SELECT COUNT(*) FROM insights WHERE manual = 1 AND createdAt > :since")
+    suspend fun countManualSince(since: Long): Int
 }
 
 @Dao

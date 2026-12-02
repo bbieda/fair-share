@@ -288,6 +288,28 @@ check("the others see her without an account and without payment details",
 s, r = remove(me_b, A, "Kasia nie należy już do grupy")
 check("and can remove her (balance 0)", r["results"][0]["ok"] is True, r)
 
+# Receipt items keep the product category given by the item-name model
+ec = uid()
+s, r = call("push", {"ops": [op("add_expense", {
+    "id": ec, "group_id": g, "payer_id": me_a, "amount": 700, "description": "Biedronka", "category": "GROCERIES",
+    "day": 20003, "is_settlement": False, "created_at": 12, "shares": [{"person_id": me_a, "amount": 700}],
+    "items": [
+        {"name": "Mleko 2%", "price": 400, "position": 0, "category": "NABIAL", "shares": [{"person_id": me_a, "amount": 400}]},
+        {"name": "Bułka", "price": 300, "position": 1, "shares": [{"person_id": me_a, "amount": 300}]},
+    ]})]}, A)
+check("expense with item categories", r["results"][0]["ok"] is True, r)
+s, r = call("pull", {"since": 0}, A)
+items = next((x["items"] for x in r["expenses"] if x["id"] == ec), [])
+check("item categories come back (none = null)", [i.get("category") for i in items] == ["NABIAL", None], items)
+
+# The AI proxy: each purpose has its own models
+s, r = call("gemini", {"purpose": "poems", "model": "gemma-4-26b-a4b-it", "request_json": "{}"}, A)
+check("gemini: unknown purpose -> 400", s == 400, (s, r))
+s, r = call("gemini", {"purpose": "polish", "model": "gemini-4-hydrogen", "request_json": "{}"}, A)
+check("gemini: a summary model is not for item names -> 400", s == 400, (s, r))
+s, r = call("gemini", {"purpose": "insights", "model": "gemini-4-hydrogen", "request_json": "{}"}, A)
+check("gemini: summary model passes the checks (AI off here -> 503)", s == 503, (s, r))
+
 s, r = call("gemini", {"model": "gemini-3.5-flash-lite", "request_json": "{}"})
 check("gemini needs login", s == 401, (s, r))
 s, r = call("gemini", {"model": "some-other-model", "request_json": "{}"}, A)

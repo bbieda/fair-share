@@ -162,6 +162,8 @@ data class ExpenseItemEntity(
     val price: Long,
     /** Order on the receipt, from 0. */
     val position: Int,
+    /** Product category from the item-name model ([com.fairshare.data.model.ItemCategory] key), null when typed by hand. */
+    val category: String? = null,
 )
 
 /**
@@ -209,6 +211,43 @@ data class ActivityLogEntity(
     val timestamp: Long = System.currentTimeMillis(),
     /** True when the phone owner paid or has a share in it (used by the "Dotyczy mnie" filter). */
     @ColumnInfo(defaultValue = "1") val involvesMe: Boolean = true,
+)
+
+/**
+ * Dictionary of receipt item names (docs/ai.md): how a line printed by a store ("PomKoktajl 0,5kg") is named in the
+ * app ("Pomidory koktajlowe 0,5 kg") and which product category it is. Filled by the item-name model and by the
+ * user's own corrections, which always win; a line already here is never sent to the model again. Only on this
+ * phone, like a keyboard's dictionary.
+ */
+@Entity(tableName = "item_names", primaryKeys = ["store", "raw"])
+data class ItemNameEntity(
+    /** Store name normalized by [com.fairshare.data.ai.ItemPolisher.key], "" when the receipt had none. */
+    val store: String,
+    /** The line as read from the receipt, normalized the same way. */
+    val raw: String,
+    val name: String,
+    val category: String?,
+    /** Typed by the user: the model never replaces it. */
+    val fromUser: Boolean,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+/** One spending summary written by the summary model (docs/ai.md). Only on this phone. */
+@Entity(tableName = "insights")
+data class InsightEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+    /** First and last day it covers, LocalDate.toEpochDay(). */
+    val periodStart: Long,
+    val periodEnd: Long,
+    /** Short headline, also the notification text. */
+    val title: String,
+    /** JSON written by [com.fairshare.data.ai.InsightWriter]: {"summary": "...", "tips": [{"text", "saving"}]}. */
+    val body: String,
+    /** Which model wrote it. */
+    val model: String,
+    /** True for "Podsumuj teraz"; the weekly one is automatic. */
+    val manual: Boolean,
 )
 
 /**

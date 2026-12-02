@@ -1,11 +1,12 @@
-# Checks the AI step of the receipt scanner end to end, the same way the app does it:
-#   this PC -> our server (api.php?action=gemini, which adds the Gemini key) -> Google Gemini -> back.
+# Checks the app's AI models end to end, the same way the app calls them:
+#   this PC -> our server (api.php?action=gemini, which adds the Gemini key) -> Google -> back.
 #
 #   scripts\sprawdz-gemini.bat
 #
 # Logs in with your FairShare account (the password is typed here and goes only to our server), sends one tiny text
-# request through the server to each scanner model, shows what came back, and logs out again. Each model costs one
-# of the account's daily AI requests (limit: 60 per account, 300 per server).
+# request through the server to every model the app uses: the scanner's, the item-name ones and the weekly summary
+# ones (docs/ai.md). Shows what came back and logs out again. Each model costs one of the account's daily requests
+# for that purpose (scanner 60, item names 150, summaries 6 per day).
 # The result, without the password or the login token, also goes to sprawdz-gemini.log in the project folder.
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
@@ -35,11 +36,18 @@ if (-not $apiUrl) {
     Say "Brak adresu serwera: ustaw fairshare.apiUrl w gradle.properties (opis w docs\chmura.md)."
     exit 1
 }
-$models = @("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+# purpose on the server -> (name for the output, field in app/build.gradle.kts, models when the field is missing)
+$purposes = [ordered]@{
+    scan     = @("skaner (zdjecie paragonu)", "GEMINI_MODELS", @("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"))
+    polish   = @("porzadkowanie nazw pozycji", "POLISH_MODELS", @("gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"))
+    insights = @("podsumowanie tygodnia", "INSIGHTS_MODELS", @("gemini-4-hydrogen", "gemini-3.8-flash", "gemma-4-31b-it", "gemini-3.5-flash-lite"))
+}
 $gradle = Join-Path $root "app\build.gradle.kts"
-if (Test-Path $gradle) {
-    $match = [regex]::Match((Get-Content $gradle -Raw), 'GEMINI_MODELS",\s*"\\"([^\\"]+)\\"')
-    if ($match.Success) { $models = @($match.Groups[1].Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+$gradleText = if (Test-Path $gradle) { Get-Content $gradle -Raw } else { "" }
+function Get-Models([string]$field, $fallback) {
+    $match = [regex]::Match($gradleText, $field + '",\s*"\\"([^\\"]+)\\"')
+    if ($match.Success) { return @($match.Groups[1].Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    return $fallback
 }
 
 # ---- One call to api.php: (HTTP status, parsed JSON answer or the raw text) ----
@@ -102,28 +110,45 @@ if ($login.status -ne 200 -or -not $login.json.token) {
 $token = "$($login.json.token)"
 Say "  zalogowano jako $($login.json.email)"
 
-# ---- 3. One tiny request per model, through the server ----
-$request = '{"contents":[{"role":"user","parts":[{"text":"Odpowiedz jednym slowem: OK"}]}],"generation_config":{"temperature":0}}'
-$working = @()
-foreach ($model in $models) {
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $result = Call-Api "gemini" @{ model = $model; request_json = $request; timeout_ms = 20000 } $token
-    $seconds = "{0:0.0}" -f $clock.Elapsed.TotalSeconds
-    if ($result.status -ne 200) {
-        # the server refused before asking Google: not logged in, AI off (no key in the config), daily limit
-        Say "  $($model): serwer odmowil, HTTP $($result.status): $(Error-Text $result)"
-        continue
+# ---- 3. One tiny request per model and purpose, through the server ----
+# Set up like the app's (data/ai/AiClient.kt): Gemma thinks "minimal", flash-lite keeps its default, the other
+# Gemini models think "low"; the scanner sends no thinking setting.
+function Request-For([string]$purpose, [string]$model) {
+    $config = '"temperature":0'
+    if ($purpose -ne "scan") {
+        if ($model.StartsWith("gemma")) { $config += ',"thinking_config":{"thinking_level":"minimal"}' }
+        elseif (-not $model.Contains("flash-lite")) { $config += ',"thinking_config":{"thinking_level":"low"}' }
     }
-    $googleStatus = [int]$result.json.status
-    $google = $null
-    try { $google = $result.json.response | ConvertFrom-Json } catch {}
-    if ($googleStatus -eq 200) {
-        $answer = ($google.candidates[0].content.parts | Where-Object { -not $_.thought } | ForEach-Object { $_.text }) -join ""
-        Say "  $($model): DZIALA, odpowiedz w $seconds s: $($answer.Trim())"
-        $working += $model
-    } else {
-        $message = if ($google -and $google.error) { $google.error.message } else { "$($result.json.response)" }
-        Say "  $($model): Google odpowiedzial HTTP $googleStatus po $seconds s: $message"
+    return '{"contents":[{"role":"user","parts":[{"text":"Odpowiedz jednym slowem: OK"}]}],"generation_config":{' + $config + '}}'
+}
+$working = @{}
+foreach ($purpose in $purposes.Keys) {
+    $label, $field, $fallback = $purposes[$purpose]
+    Say ""
+    Say "$($label):"
+    $working[$purpose] = @()
+    foreach ($model in (Get-Models $field $fallback)) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $result = Call-Api "gemini" @{ purpose = $purpose; model = $model; request_json = (Request-For $purpose $model); timeout_ms = 30000 } $token 60
+        $seconds = "{0:0.0}" -f $clock.Elapsed.TotalSeconds
+        if ($result.status -ne 200) {
+            # the server refused before asking Google: not logged in, AI off (no key), daily limit, model not allowed
+            Say "  $($model): serwer odmowil, HTTP $($result.status): $(Error-Text $result)"
+            continue
+        }
+        $googleStatus = [int]$result.json.status
+        $google = $null
+        try { $google = $result.json.response | ConvertFrom-Json } catch {}
+        if ($googleStatus -eq 200) {
+            $answer = ($google.candidates[0].content.parts | Where-Object { -not $_.thought } | ForEach-Object { $_.text }) -join ""
+            $thoughts = $google.usageMetadata.thoughtsTokenCount
+            $thinking = if ($thoughts) { " (myslenie: $thoughts tokenow)" } else { "" }
+            Say "  $($model): DZIALA, odpowiedz w $seconds s$($thinking): $($answer.Trim())"
+            $working[$purpose] += $model
+        } else {
+            $message = if ($google -and $google.error) { $google.error.message } else { "$($result.json.response)" }
+            Say "  $($model): Google odpowiedzial HTTP $googleStatus po $seconds s: $message"
+        }
     }
 }
 
@@ -131,8 +156,11 @@ foreach ($model in $models) {
 $null = Call-Api "logout" @{} $token
 
 Say ""
-if ($working.Count -gt 0) {
-    Say "WYNIK: Gemini dziala przez serwer ($($working -join ', ')). Skaner uzyje AI, gdy suma sie nie zgadza."
-} else {
-    Say "WYNIK: Gemini NIE dziala przez serwer. Przyczyna jest wyzej, opis w docs\skaner.md (sekcja Klucz Gemini)."
+foreach ($purpose in $purposes.Keys) {
+    $label = $purposes[$purpose][0]
+    if ($working[$purpose].Count -gt 0) {
+        Say "WYNIK, $($label): dziala ($($working[$purpose] -join ', '))."
+    } else {
+        Say "WYNIK, $($label): NIE dziala. Przyczyna wyzej; opis w docs\ai.md i docs\skaner.md."
+    }
 }
