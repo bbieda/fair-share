@@ -217,7 +217,7 @@ fun PodzielPozycjeScreen(
                     val unassigned = vm.unassignedItems
                     Text(
                         if (unassigned > 0) "Bez osoby: " + plural(unassigned, "pozycja", "pozycje", "pozycji")
-                        else "Razem ${Money.format(vm.itemsSum)}",
+                        else "Razem ${Money.formatPln(vm.itemsSum)}",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         color = if (unassigned > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -292,7 +292,7 @@ private fun ItemCard(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    Money.format(item.price),
+                    Money.formatPln(item.price),
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = if (item.price < 0) Positive else MaterialTheme.colorScheme.onBackground,
@@ -345,7 +345,7 @@ private fun ItemCard(
                         item.sharedBy.size == 1 -> "W całości: " +
                             (members.firstOrNull { it.id in item.sharedBy }?.let { if (it.isMe) "Ty" else it.name } ?: "1 osoba")
                         // the parts differ by a grosz when the price does not divide evenly
-                        else -> "po ${Money.format(shares.values.maxOrNull() ?: 0L)} · " +
+                        else -> "po ${Money.formatPln(shares.values.maxOrNull() ?: 0L)} · " +
                             if (everyone) "wszyscy" else plural(item.sharedBy.size, "osoba", "osoby", "osób")
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -430,7 +430,7 @@ private fun PersonTotal(member: UserEntity, total: Long) {
                 maxLines = 1,
             )
             Text(
-                Money.format(total),
+                Money.formatPln(total),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = if (total == 0L) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
@@ -453,7 +453,7 @@ private fun GapBanner(itemsSum: Long, receiptTotal: Long, gap: Long, onFix: () -
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = color, modifier = Modifier.size(20.dp))
             Text(
-                "Pozycje dają ${Money.format(itemsSum)}, a paragon ${Money.format(receiptTotal)}. " +
+                "Pozycje dają ${Money.formatPln(itemsSum)}, a paragon ${Money.formatPln(receiptTotal)}. " +
                     "Popraw ceny albo dodaj pozycję na różnicę.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = color,
@@ -463,7 +463,7 @@ private fun GapBanner(itemsSum: Long, receiptTotal: Long, gap: Long, onFix: () -
             )
         }
         TextButton(onClick = onFix) {
-            Text(if (gap > 0) "Dodaj „Inne” ${Money.format(gap)}" else "Dodaj „Rabat” ${Money.format(gap)}")
+            Text(if (gap > 0) "Dodaj „Inne” ${Money.formatPln(gap)}" else "Dodaj „Rabat” ${Money.formatPln(gap)}")
         }
     }
 }
@@ -505,7 +505,7 @@ private fun ItemDialog(
                         error = null
                     },
                     label = { Text("Cena") },
-                    suffix = { Text(Money.currencyCode) },
+                    suffix = { Text("zł") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth(),

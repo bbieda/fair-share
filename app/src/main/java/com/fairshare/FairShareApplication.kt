@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
 import com.fairshare.data.AppSettings
+import com.fairshare.data.ExchangeRates
 import com.fairshare.data.ai.AiClient
 import com.fairshare.data.ai.InsightWriter
 import com.fairshare.data.ai.Insights
@@ -19,8 +20,11 @@ import com.fairshare.ui.ensureNotificationChannel
 
 /** Holds the single database, repository and sync instances for the whole app. */
 class FairShareApplication : Application() {
-    val database: FairShareDatabase by lazy { FairShareDatabase.build(this) }
+    // a dropped local copy (older app installed over a newer one) is downloaded again from scratch, quietly
+    val database: FairShareDatabase by lazy { FairShareDatabase.build(this) { session.cursor = 0L } }
     val settings: AppSettings by lazy { AppSettings(this) }
+    /** NBP exchange rates for showing amounts in the currency chosen in Profil. */
+    val rates: ExchangeRates by lazy { ExchangeRates(this) }
     val session: Session by lazy { Session(this) }
     /** The FairShare server: sync, and the receipt scanner's AI step (the Gemini key lives on the server). */
     val api: FairShareApi by lazy { FairShareApi(BuildConfig.API_BASE_URL) { session.token } }

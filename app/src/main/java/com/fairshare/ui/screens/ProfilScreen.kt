@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.LockReset
 import androidx.compose.material.icons.outlined.NoAccounts
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,10 +74,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fairshare.data.AppSettings
 import com.fairshare.data.model.ExpenseCategory
+import com.fairshare.data.model.Money
+import com.fairshare.data.model.PaymentMethods
 import com.fairshare.data.sync.SyncManager
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.ConfirmDialog
 import com.fairshare.ui.components.ListRow
+import com.fairshare.ui.components.PaymentField
+import com.fairshare.ui.components.PaymentFieldDialog
 import com.fairshare.ui.components.TextInputDialog
 import com.fairshare.ui.rememberProfilePhoto
 import com.fairshare.ui.theme.FairShareTheme
@@ -98,7 +104,7 @@ fun ProfilScreen(
     val photo by rememberProfilePhoto(me?.photoUri)
 
     var editingName by rememberSaveable { mutableStateOf(false) }
-    var editingPayment by rememberSaveable { mutableStateOf(false) }
+    var editingPayment by rememberSaveable { mutableStateOf<PaymentField?>(null) }
     var editingCurrency by rememberSaveable { mutableStateOf(false) }
     var showPhotoOptions by rememberSaveable { mutableStateOf(false) }
     var showTheme by rememberSaveable { mutableStateOf(false) }
@@ -153,7 +159,7 @@ fun ProfilScreen(
         onBack = onBack,
         onEditName = { editingName = true },
         onEditPhoto = { showPhotoOptions = true },
-        onEditPayment = { editingPayment = true },
+        onEditPayment = { field -> editingPayment = field },
         onEditCurrency = { editingCurrency = true },
         onToggleNotifications = { enabled ->
             val needsPermission = enabled && Build.VERSION.SDK_INT >= 33 &&
@@ -234,15 +240,12 @@ fun ProfilScreen(
         )
     }
 
-    if (editingPayment) {
-        TextInputDialog(
-            title = "Dane do spłat",
-            label = "Nr konta / Telefon BLIK",
-            confirmLabel = "Zapisz",
-            initialValue = me?.paymentDetails.orEmpty(),
-            allowEmpty = true,
-            onDismiss = { editingPayment = false },
-            onConfirm = viewModel::updatePaymentDetails,
+    editingPayment?.let { field ->
+        PaymentFieldDialog(
+            field = field,
+            current = PaymentMethods.parse(me?.paymentDetails),
+            onDismiss = { editingPayment = null },
+            onConfirm = { methods -> viewModel.updatePaymentDetails(methods.encode().orEmpty()) },
         )
     }
 
@@ -314,7 +317,7 @@ private fun ProfilContent(
     onBack: () -> Unit = {},
     onEditName: () -> Unit = {},
     onEditPhoto: () -> Unit = {},
-    onEditPayment: () -> Unit = {},
+    onEditPayment: (PaymentField) -> Unit = {},
     onEditCurrency: () -> Unit = {},
     onToggleNotifications: (Boolean) -> Unit = {},
     onEditCategories: () -> Unit = {},
@@ -381,16 +384,37 @@ private fun ProfilContent(
         SettingsSection("Rozliczenia")
         ListRow(
             Icons.Outlined.Payments,
-            "Waluta domyślna",
-            supporting = "$currency, waluta rozliczeń",
+            "Waluta",
+            supporting = when {
+                currency == "PLN" -> "PLN, kwoty w złotych"
+                Money.converted && Money.currencyCode == currency ->
+                    "$currency · 1 $currency = ${"%.4f".format(Money.rate)} zł, kurs NBP" + (Money.rateDate?.let { " z $it" } ?: "")
+                else -> "$currency · kurs NBP pobierze się po połączeniu z internetem"
+            },
             onClick = onEditCurrency,
         )
+        // How the others pay me back: each method on its own, shown to them in "Rozlicz się"
+        val payment = PaymentMethods.parse(paymentDetails)
         ListRow(
             Icons.Outlined.AccountBalance,
-            "Dane do spłat",
-            supporting = paymentDetails.ifBlank { "Dodaj numer konta lub telefon BLIK" },
-            onClick = onEditPayment,
+            "Numer konta",
+            supporting = payment.account?.let(PaymentMethods::formatAccount) ?: "Dodaj numer konta do przelewu",
+            onClick = { onEditPayment(PaymentField.ACCOUNT) },
         )
+        ListRow(
+            Icons.Outlined.Smartphone,
+            "Telefon do BLIK",
+            supporting = payment.phone?.let(PaymentMethods::formatPhone) ?: "Dodaj numer do przelewu na telefon",
+            onClick = { onEditPayment(PaymentField.PHONE) },
+        )
+        payment.other?.let { other ->
+            ListRow(
+                Icons.Outlined.Description,
+                "Inne dane do spłat",
+                supporting = other,
+                onClick = { onEditPayment(PaymentField.OTHER) },
+            )
+        }
 
         SettingsSection("Aplikacja")
         SwitchRow(
@@ -715,9 +739,16 @@ private fun CurrencySelectionDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Wybierz domyślną walutę") },
+        title = { Text("Waluta") },
         text = {
             Column {
+                Text(
+                    "Kwoty w grupach są zapisywane i dzielone w złotych, tak samo dla wszystkich. Wybrana waluta " +
+                        "zmienia tylko to, jak je widzisz: przeliczamy je po średnim kursie NBP.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
                 currencies.forEach { (code, label) ->
                     Row(
                         modifier = Modifier
@@ -761,7 +792,7 @@ private fun ProfilPreview() {
         Surface(color = MaterialTheme.colorScheme.background) {
             ProfilContent(
                 name = "Oskar",
-                paymentDetails = "BLIK: 500 600 700",
+                paymentDetails = "Telefon: 500 600 700",
                 currency = "PLN",
                 photo = null,
                 theme = AppSettings.THEME_DARK,

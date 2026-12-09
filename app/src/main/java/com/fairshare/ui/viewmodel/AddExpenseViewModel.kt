@@ -442,7 +442,7 @@ class AddExpenseViewModel(
         }
         val sum = parsed.values.sum()
         if (sum != total) {
-            return fail("Udziały (${Money.format(sum)}) muszą sumować się do ${Money.format(total)}").let { null }
+            return fail("Udziały (${Money.formatPln(sum)}) muszą sumować się do ${Money.formatPln(total)}").let { null }
         }
         return parsed
     }

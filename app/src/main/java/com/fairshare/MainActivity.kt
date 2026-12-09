@@ -48,9 +48,17 @@ class MainActivity : ComponentActivity() {
                 AppSettings.THEME_SYSTEM -> systemDark
                 else -> true
             }
-            // Money.currencyCode is Compose state, so every screen redraws when the currency changes
+            // Amounts are shown in the currency chosen in Profil, converted at the NBP rate (Money is Compose state,
+            // so every screen redraws): the stored rate at once, then a fresh one when it is old
             val currency = me?.defaultCurrency ?: "PLN"
-            LaunchedEffect(currency) { Money.currencyCode = currency }
+            LaunchedEffect(currency) {
+                if (currency == "PLN") {
+                    Money.showIn("PLN", null, null)
+                } else {
+                    app.rates.cached(currency).let { Money.showIn(currency, it?.mid, it?.date) }
+                    app.rates.get(currency)?.let { Money.showIn(currency, it.mid, it.date) }
+                }
+            }
             FairShareTheme(darkTheme = dark) {
                 if (account == null) LogowanieScreen() else FairShareApp()
             }

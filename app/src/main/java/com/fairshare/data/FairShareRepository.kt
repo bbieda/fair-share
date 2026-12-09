@@ -417,9 +417,9 @@ class FairShareRepository(
             val action = if (isSettlement) "SETTLEMENT" else "ADD_EXPENSE"
             val payerName = users.getById(payerId)?.name ?: "Ktoś"
             val text = if (isSettlement) {
-                "$cleanDesc · ${Money.format(amount)}"
+                "$cleanDesc · ${Money.formatPln(amount)}"
             } else {
-                "Dodano wydatek „$cleanDesc” · $payerName zapłacił(a) ${Money.format(amount)}"
+                "Dodano wydatek „$cleanDesc” · $payerName zapłacił(a) ${Money.formatPln(amount)}"
             }
             logActivity(action, text, groupId, involved = shares.keys + payerId)
             expenseId

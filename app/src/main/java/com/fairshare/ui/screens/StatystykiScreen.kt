@@ -178,7 +178,7 @@ fun StatystykiScreen(
     if (editBudget) {
         TextInputDialog(
             title = "Miesięczny budżet",
-            label = "Kwota, 0 = bez limitu",
+            label = "Kwota w zł, 0 = bez limitu",
             confirmLabel = "Zapisz",
             initialValue = if (state.budgetGrosze > 0) Money.formatInput(state.budgetGrosze) else "",
             onDismiss = { editBudget = false },

@@ -85,8 +85,8 @@ class ProfileViewModel(
 
     fun updateCurrency(currency: String) {
         viewModelScope.launch {
+            // MainActivity shows the amounts in it as soon as the profile changes
             repository.updateCurrency(currency)
-            Money.currencyCode = currency
         }
     }
 

@@ -39,7 +39,7 @@ data class Digest(
 
     fun toPrompt(): String = buildString {
         val day = DateTimeFormatter.ofPattern("d.MM.yyyy")
-        fun money(grosze: Long) = Money.format(grosze, currency = currency)
+        fun money(grosze: Long) = Money.formatPln(grosze)
         appendLine("Okres: ${from.format(day)} – ${to.format(day)} (ostatnie 7 dni). Kwoty to mój udział w wydatkach, bez spłat między znajomymi.")
         appendLine("Razem: ${money(total)}; liczba wydatków: $expenseCount; w poprzednich 7 dniach: ${money(previousTotal)}.")
         if (categories.isNotEmpty()) {

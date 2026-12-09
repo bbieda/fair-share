@@ -94,9 +94,9 @@ class ScanArchive(context: Context) {
         appendLine()
         appendLine("== $title ==")
         appendLine("Sklep: ${receipt.store ?: "?"}")
-        appendLine("Do zapłaty: ${receipt.totalGrosze?.let { Money.format(it) } ?: "nie znaleziono"}")
-        appendLine("Suma pozycji: ${Money.format(receipt.itemsSumGrosze)} (zgodna: ${if (receipt.sumMatches) "tak" else "nie"})")
-        receipt.items.forEach { appendLine("  ${it.name} = ${Money.format(it.priceGrosze)}") }
+        appendLine("Do zapłaty: ${receipt.totalGrosze?.let { Money.formatPln(it) } ?: "nie znaleziono"}")
+        appendLine("Suma pozycji: ${Money.formatPln(receipt.itemsSumGrosze)} (zgodna: ${if (receipt.sumMatches) "tak" else "nie"})")
+        receipt.items.forEach { appendLine("  ${it.name} = ${Money.formatPln(it.priceGrosze)}") }
         receipt.notes.forEach { appendLine("  uwaga: $it") }
     }
 

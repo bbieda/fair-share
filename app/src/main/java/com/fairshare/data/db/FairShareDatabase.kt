@@ -42,11 +42,22 @@ abstract class FairShareDatabase : RoomDatabase() {
         /** File name of the SQLite database: /data/data/com.fairshare/databases/fairshare.db */
         const val FILE_NAME = "fairshare.db"
 
-        fun build(context: Context): FairShareDatabase =
+        /**
+         * [onWiped]: the local copy was dropped and must be downloaded again in full (see below).
+         */
+        fun build(context: Context, onWiped: () -> Unit = {}): FairShareDatabase =
             Room.databaseBuilder(context.applicationContext, FairShareDatabase::class.java, FILE_NAME)
                 // Up to version 5 the data was local only; it is not carried over to the server
                 .fallbackToDestructiveMigrationFrom(1, 2, 3, 4, 5)
                 .addMigrations(MIGRATION_6_7)
+                // A newer version of the app ran on this phone before (e.g. a build from another branch): instead
+                // of refusing to start, the local copy is dropped and downloaded again, since the data lives on the
+                // server. Only changes not sent yet and this phone's own extras (item names dictionary, summaries)
+                // are lost.
+                .fallbackToDestructiveMigrationOnDowngrade()
+                .addCallback(object : Callback() {
+                    override fun onDestructiveMigration(db: SupportSQLiteDatabase) = onWiped()
+                })
                 .build()
 
         /** 7: product category of receipt items, the dictionary of item names and the spending summaries (docs/ai.md). */

@@ -302,7 +302,7 @@ private fun ScanResult(outcome: ReceiptScanner.Outcome, savedAs: String?, aiAvai
             color = if (receipt.store == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            receipt.totalGrosze?.let { Money.format(it) } ?: "Nie znaleziono sumy",
+            receipt.totalGrosze?.let { Money.formatPln(it) } ?: "Nie znaleziono sumy",
             fontSize = if (receipt.totalGrosze == null) 24.sp else 40.sp,
             lineHeight = 48.sp,
             fontWeight = FontWeight.Medium,
@@ -378,7 +378,7 @@ private fun ScanResult(outcome: ReceiptScanner.Outcome, savedAs: String?, aiAvai
         ) {
             Text(item.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             Text(
-                Money.format(item.priceGrosze),
+                Money.formatPln(item.priceGrosze),
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (item.priceGrosze < 0) Negative else MaterialTheme.colorScheme.onBackground,
             )
@@ -388,7 +388,7 @@ private fun ScanResult(outcome: ReceiptScanner.Outcome, savedAs: String?, aiAvai
     if (receipt.items.isNotEmpty()) {
         Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
             Text("Suma pozycji", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            Text(Money.format(receipt.itemsSumGrosze), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text(Money.formatPln(receipt.itemsSumGrosze), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
         }
     }
 
@@ -579,7 +579,7 @@ private fun InfoLine(label: String, value: String) {
     }
 }
 
-private fun Long.pln(): String = Money.format(this)
+private fun Long.pln(): String = Money.formatPln(this)
 
 private fun duration(ms: Long): String =
     if (ms < 1000) "$ms ms" else String.format(Locale.forLanguageTag("pl-PL"), "%.1f s", ms / 1000.0)

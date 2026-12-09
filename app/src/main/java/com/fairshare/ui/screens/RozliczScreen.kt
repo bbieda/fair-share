@@ -47,9 +47,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fairshare.data.db.SettlementLine
+import com.fairshare.data.model.PaymentMethods
 import com.fairshare.data.model.Money
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.EmptyHint
+import com.fairshare.ui.components.PaymentActions
+import com.fairshare.ui.components.PaymentMethodsDialog
+import com.fairshare.ui.components.PaymentMethodsList
 import com.fairshare.ui.components.LetterAvatar
 import com.fairshare.ui.components.SectionCard
 import com.fairshare.ui.components.avatarColorsFor
@@ -115,10 +119,14 @@ fun RozliczScreen(
                 SettlementRow(
                     line = line,
                     amountColor = Negative,
-                    // when I have to pay, show where the money should go
-                    paymentHint = line.paymentDetails?.takeIf { it.isNotBlank() }
-                        ?.let { "Dane do spłaty: $it" }
-                        ?: if (line.hasAccount) "${line.name} nie podał(a) jeszcze danych do spłaty" else "Dodaj dane do spłaty tej osoby",
+                    // when I have to pay, show where the money should go: the account and/or phone the person set,
+                    // each copied with a tap
+                    payment = PaymentMethods.parse(line.paymentDetails),
+                    paymentHint = when {
+                        !PaymentMethods.parse(line.paymentDetails).isEmpty -> if (line.hasAccount) null else "Zmień dane do spłaty"
+                        line.hasAccount -> "${line.name} nie podał(a) jeszcze danych do spłaty"
+                        else -> "Dodaj dane do spłaty tej osoby"
+                    },
                     // someone with an account sets them in their own profile; for the others I can type them in
                     onPaymentClick = { if (!line.hasAccount) editingPaymentFor = line.userId },
                 ) {
@@ -152,19 +160,12 @@ fun RozliczScreen(
         }
 
         // Payment details of the phone owner: the other side needs them to pay me back
-        me?.paymentDetails?.takeIf { it.isNotBlank() }?.let { mine ->
-            val clipboard = LocalClipboardManager.current
+        PaymentMethods.parse(me?.paymentDetails).takeIf { !it.isEmpty }?.let { mine ->
             SectionTitle("Twoje dane do spłat", Modifier.padding(top = 8.dp))
+            PaymentMethodsList(mine)
+            PaymentActions(me?.name.orEmpty(), mine, toContacts = false)
             Text(
-                mine,
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { clipboard.setText(AnnotatedString(mine)) }
-                    .padding(vertical = 8.dp),
-            )
-            Text(
-                "Dotknij, żeby skopiować.",
+                "Dotknij numeru, żeby go skopiować, albo wyślij wszystko przez Udostępnij. Zmienisz je w Profilu.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -214,14 +215,11 @@ fun RozliczScreen(
     editingPaymentFor?.let { userId ->
         val person = lines.firstOrNull { it.userId == userId }
         if (person != null) {
-            com.fairshare.ui.components.TextInputDialog(
+            PaymentMethodsDialog(
                 title = "Dane do spłaty: ${person.name}",
-                label = "Nr konta / telefon BLIK",
-                confirmLabel = "Zapisz",
-                initialValue = person.paymentDetails.orEmpty(),
-                allowEmpty = true,
+                current = PaymentMethods.parse(person.paymentDetails),
                 onDismiss = { editingPaymentFor = null },
-                onConfirm = { viewModel.savePaymentDetails(userId, it) },
+                onConfirm = { methods -> viewModel.savePaymentDetails(userId, methods.encode().orEmpty()) },
             )
         } else {
             editingPaymentFor = null
@@ -248,7 +246,7 @@ private fun SettleDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Grupa: ${line.groupName}. Saldo: ${Money.format(full)}.",
+                    "Grupa: ${line.groupName}. Saldo: ${Money.formatPln(full)}" + if (Money.converted) " (${Money.format(full)})." else ".",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -256,11 +254,11 @@ private fun SettleDialog(
                     value = input,
                     onValueChange = { new -> input = new.filter { it.isDigit() || it == ',' || it == '.' } },
                     label = { Text("Kwota") },
-                    suffix = { Text(Money.currencyCode) },
+                    suffix = { Text("zł") },
                     singleLine = true,
                     isError = input.isNotEmpty() && !valid,
                     supportingText = {
-                        if (input.isNotEmpty() && !valid) Text("Wpisz kwotę od 0,01 do ${Money.format(full)}")
+                        if (input.isNotEmpty() && !valid) Text("Wpisz kwotę od 0,01 do ${Money.formatPln(full)}")
                     },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth(),
@@ -300,6 +298,8 @@ private fun SettlementRow(
     amountColor: Color,
     paymentHint: String?,
     onPaymentClick: () -> Unit,
+    /** Where to send the money (only when I pay): each method the person set, copied with a tap. */
+    payment: PaymentMethods? = null,
     action: @Composable () -> Unit,
 ) {
     Row(
@@ -324,6 +324,10 @@ private fun SettlementRow(
                 lineHeight = 18.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            payment?.takeIf { !it.isEmpty }?.let { methods ->
+                PaymentMethodsList(methods, Modifier.padding(top = 2.dp), compact = true)
+                PaymentActions(line.name, methods)
+            }
             if (paymentHint != null) {
                 Text(
                     paymentHint,

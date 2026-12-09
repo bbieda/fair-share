@@ -66,6 +66,7 @@ import com.fairshare.ui.components.SpinWheelDialog
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.LetterAvatar
 import com.fairshare.ui.components.ListRow
+import com.fairshare.ui.components.TextInputDialog
 import com.fairshare.ui.components.avatarColorsFor
 import com.fairshare.ui.components.dayLabel
 import com.fairshare.ui.components.icon
@@ -95,6 +96,7 @@ fun DodajWydatekScreen(
     var categoryMenuOpen by remember { mutableStateOf(false) }
     var datePickerOpen by remember { mutableStateOf(false) }
     var spinWheelOpen by remember { mutableStateOf(false) }
+    var convertOpen by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         Column(
@@ -170,13 +172,28 @@ fun DodajWydatekScreen(
                     },
                 )
                 Text(
-                    Money.currencyCode,
+                    "zł",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary)
+            // Amounts are typed and split in złoty. With another currency chosen in Profil: what this is in it, and
+            // an amount in that currency (a bill abroad) converted into złoty
+            if (Money.converted) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        Money.parse(vm.amount)?.let { "≈ ${Money.format(it)}" } ?: "Kwota w złotych",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!byItems) {
+                        TextButton(onClick = { convertOpen = true }) { Text("Wpisz w ${Money.currencyCode}") }
+                    }
+                }
+            }
 
             TextField(
                 value = vm.description,
@@ -232,7 +249,7 @@ fun DodajWydatekScreen(
                     byItems -> "Po pozycjach, " + plural(vm.items.size, "pozycja", "pozycje", "pozycji")
                     vm.participantIds.isEmpty() -> "Zaznacz osoby poniżej"
                     vm.splitMode == SplitMode.CUSTOM -> "Własne kwoty"
-                    equal != null -> "Równo, największy udział ${Money.format(equal.values.max())}"
+                    equal != null -> "Równo, największy udział ${Money.formatPln(equal.values.max())}"
                     else -> "Równo, " + plural(vm.participantIds.size, "osoba", "osoby", "osób")
                 },
                 overline = "Podział",
@@ -257,7 +274,7 @@ fun DodajWydatekScreen(
                 ) {
                     vm.members.forEach { member ->
                         val label = if (member.isMe) "Ty" else member.name
-                        val shareText = equal?.get(member.id)?.let { " · ${Money.format(it, withCurrency = false)}" }.orEmpty()
+                        val shareText = equal?.get(member.id)?.let { " · ${Money.formatPln(it, withCurrency = false)}" }.orEmpty()
                         AppFilterChip(
                             if (vm.splitMode == SplitMode.EQUAL && member.id in vm.participantIds) label + shareText else label,
                             selected = member.id in vm.participantIds,
@@ -271,7 +288,7 @@ fun DodajWydatekScreen(
                             value = vm.customShares[member.id].orEmpty(),
                             onValueChange = { vm.updateCustomShare(member.id, it) },
                             label = { Text(if (member.isMe) "Ty" else member.name) },
-                            suffix = { Text(Money.currencyCode) },
+                            suffix = { Text("zł") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             modifier = Modifier
@@ -283,7 +300,7 @@ fun DodajWydatekScreen(
                     val total = Money.parse(vm.amount)
                     if (sum != null && total != null && sum != total) {
                         Text(
-                            "Suma udziałów ${Money.format(sum)} · wydatek ${Money.format(total)}",
+                            "Suma udziałów ${Money.formatPln(sum)} · wydatek ${Money.formatPln(total)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.padding(start = 40.dp, bottom = 8.dp),
@@ -404,6 +421,25 @@ fun DodajWydatekScreen(
         )
     }
 
+    if (convertOpen) {
+        TextInputDialog(
+            title = "Kwota w ${Money.currencyCode}",
+            label = "Kwota w ${Money.currencyCode}",
+            confirmLabel = "Przelicz",
+            onDismiss = { convertOpen = false },
+            validate = { text -> if (Money.parse(text) != null) null else "Wpisz poprawną kwotę, np. 12,50" },
+            onConfirm = { text -> Money.parse(text)?.let(Money::toPln)?.let { vm.updateAmount(Money.formatInput(it)) } },
+            extraContent = {
+                Text(
+                    "Po średnim kursie NBP: 1 ${Money.currencyCode} = ${"%.4f".format(Money.rate ?: 0.0)} zł" +
+                        (Money.rateDate?.let { " ($it)" } ?: "") + ". Wydatek zapisze się w złotych.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+        )
+    }
+
     if (spinWheelOpen) {
         SpinWheelDialog(
             members = vm.members,
@@ -472,7 +508,7 @@ private fun ItemsSplitSummary(vm: AddExpenseViewModel, onSplitItems: () -> Unit)
                         )
                     }
                     Text(
-                        Money.format(perUser[member.id] ?: 0L),
+                        Money.formatPln(perUser[member.id] ?: 0L),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = if (count == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onBackground,
@@ -488,7 +524,7 @@ private fun ItemsSplitSummary(vm: AddExpenseViewModel, onSplitItems: () -> Unit)
             }
             vm.itemsGap?.let { gap ->
                 Text(
-                    "Pozycje dają ${Money.format(vm.itemsSum)}, a paragon ${Money.format(vm.itemsSum + gap)}. " +
+                    "Pozycje dają ${Money.formatPln(vm.itemsSum)}, a paragon ${Money.formatPln(vm.itemsSum + gap)}. " +
                         "Popraw pozycje w „Podziel pozycje”.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
