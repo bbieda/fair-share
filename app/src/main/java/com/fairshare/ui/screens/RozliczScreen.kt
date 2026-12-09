@@ -46,8 +46,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.fairshare.data.PendingSettlement
 import com.fairshare.data.db.SettlementLine
 import com.fairshare.data.model.Money
+import com.fairshare.ui.components.PersonAvatar
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.EmptyHint
 import com.fairshare.ui.components.LetterAvatar
@@ -66,6 +68,7 @@ fun RozliczScreen(
     viewModel: RozliczViewModel = viewModel(factory = AppViewModelProvider.Factory),
 ) {
     val lines: List<SettlementLine> by viewModel.lines.collectAsStateWithLifecycle()
+    val pending: List<PendingSettlement> by viewModel.pending.collectAsStateWithLifecycle()
     val me by viewModel.me.collectAsStateWithLifecycle()
 
     // balance < 0: I owe that person, balance > 0: that person owes me
@@ -107,6 +110,16 @@ fun RozliczScreen(
             )
         }
 
+        if (pending.isNotEmpty()) {
+            PendingSettlementsCard(
+                items = pending,
+                onConfirm = viewModel::confirm,
+                onReject = viewModel::reject,
+                onCancel = viewModel::cancel,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        }
+
         SectionTitle("Ty oddajesz", Modifier.padding(top = 16.dp))
         if (toPay.isEmpty()) {
             EmptyHint("Nie masz nic do oddania.")
@@ -122,10 +135,12 @@ fun RozliczScreen(
                     // someone with an account sets them in their own profile; for the others I can type them in
                     onPaymentClick = { if (!line.hasAccount) editingPaymentFor = line.userId },
                 ) {
-                    FilledTonalButton(
-                        onClick = { settling = line.userId to line.groupId },
-                        modifier = Modifier.height(40.dp),
-                    ) { Text("Zapisz spłatę") }
+                    if (line.left > 0) {
+                        FilledTonalButton(
+                            onClick = { settling = line.userId to line.groupId },
+                            modifier = Modifier.height(40.dp),
+                        ) { Text("Zapisz spłatę") }
+                    }
                 }
             }
         }
@@ -141,12 +156,14 @@ fun RozliczScreen(
                     paymentHint = null,
                     onPaymentClick = {},
                 ) {
-                    OutlinedButton(
-                        onClick = { settling = line.userId to line.groupId },
-                        modifier = Modifier.height(40.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
-                    ) { Text("Rozlicz") }
+                    if (line.left > 0) {
+                        OutlinedButton(
+                            onClick = { settling = line.userId to line.groupId },
+                            modifier = Modifier.height(40.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                        ) { Text("Rozlicz") }
+                    }
                 }
             }
         }
@@ -187,7 +204,8 @@ fun RozliczScreen(
             Text(
                 "Salda są liczone osobno dla każdej grupy. W grupie z trzema lub więcej osobami długi są " +
                     "uproszczone, więc możesz oddawać komuś, z kim nie dzieliłeś wydatku, za to przelewów jest " +
-                    "jak najmniej. Możesz rozliczyć całą kwotę albo tylko jej część.",
+                    "jak najmniej. Możesz rozliczyć całą kwotę albo tylko jej część. Spłatę z osobą, która ma " +
+                    "konto, musi potwierdzić druga strona; do tego czasu salda się nie zmieniają.",
                 fontSize = 13.sp,
                 lineHeight = 18.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -236,7 +254,8 @@ private fun SettleDialog(
     onDismiss: () -> Unit,
     onConfirm: (Long) -> Unit,
 ) {
-    val full = abs(line.balance)
+    // what already waits for confirmation cannot be recorded again
+    val full = line.left
     var input by rememberSaveable(line.userId, line.groupId) { mutableStateOf(Money.formatInput(full)) }
     val amount = Money.parse(input)
     val valid = amount != null && amount <= full
@@ -248,10 +267,18 @@ private fun SettleDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Grupa: ${line.groupName}. Saldo: ${Money.format(full)}.",
+                    "Grupa: ${line.groupName}. Saldo: ${Money.format(abs(line.balance))}." +
+                        if (line.pending > 0) " Czeka na potwierdzenie: ${Money.format(line.pending)}." else "",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (line.hasAccount) {
+                    Text(
+                        "${line.name} dostanie spłatę do potwierdzenia. Saldo zmieni się, gdy ją potwierdzi.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { new -> input = new.filter { it.isDigit() || it == ',' || it == '.' } },
@@ -309,7 +336,7 @@ private fun SettlementRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        LetterAvatar(text = initialOf(line.name), colors = avatarColorsFor(line.userId))
+        PersonAvatar(line.name, line.userId)
         Column(Modifier.weight(1f)) {
             Text(line.name, style = MaterialTheme.typography.bodyLarge)
             Text(
@@ -324,6 +351,14 @@ private fun SettlementRow(
                 lineHeight = 18.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (line.pending > 0) {
+                Text(
+                    "Czeka na potwierdzenie: ${Money.format(line.pending)}",
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (paymentHint != null) {
                 Text(
                     paymentHint,
@@ -335,5 +370,87 @@ private fun SettlementRow(
             }
         }
         action()
+    }
+}
+
+/**
+ * Repayments waiting for confirmation (docs/chmura.md): the ones the other side recorded and I answer
+ * (Potwierdź / Odrzuć), and, with [onCancel], the ones I recorded and wait for. None of them changes a balance
+ * until it is confirmed; a rejected one disappears, as if it had not been recorded.
+ */
+@Composable
+internal fun PendingSettlementsCard(
+    items: List<PendingSettlement>,
+    onConfirm: (PendingSettlement) -> Unit,
+    onReject: (PendingSettlement) -> Unit,
+    modifier: Modifier = Modifier,
+    onCancel: ((PendingSettlement) -> Unit)? = null,
+) {
+    var rejecting by remember { mutableStateOf<PendingSettlement?>(null) }
+    SectionCard(modifier = modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Spłaty do potwierdzenia", style = MaterialTheme.typography.titleSmall)
+            items.forEach { item ->
+                val amount = Money.format(item.row.amount)
+                val text = when {
+                    item.awaitsMe && item.iPaid -> "${item.otherName} zapisał(a), że oddałeś(-aś) $amount"
+                    item.awaitsMe -> "${item.otherName} zapisał(a), że oddał(a) Ci $amount"
+                    item.iPaid -> "Czeka, aż ${item.otherName} potwierdzi, że dostał(a) $amount"
+                    else -> "Czeka, aż ${item.otherName} potwierdzi, że oddał(a) Ci $amount"
+                }
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        PersonAvatar(item.otherName, if (item.iPaid) item.row.receiverId else item.row.payerId, size = 36.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text(text, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                item.row.groupName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (item.awaitsMe) {
+                            TextButton(onClick = { rejecting = item }) {
+                                Text("Odrzuć", color = MaterialTheme.colorScheme.error)
+                            }
+                            FilledTonalButton(onClick = { onConfirm(item) }, modifier = Modifier.height(40.dp)) {
+                                Text("Potwierdź")
+                            }
+                        } else if (onCancel != null) {
+                            TextButton(onClick = { onCancel(item) }) { Text("Anuluj spłatę") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rejecting?.let { item ->
+        AlertDialog(
+            onDismissRequest = { rejecting = null },
+            title = { Text("Odrzucić spłatę?") },
+            text = {
+                Text(
+                    "${Money.format(item.row.amount)} od ${item.otherName} (${item.row.groupName}) zniknie, " +
+                        "a saldo zostanie takie jak przed jej zapisaniem. ${item.otherName} zobaczy to w aktywności."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onReject(item)
+                    rejecting = null
+                }) { Text("Odrzuć", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { rejecting = null }) { Text("Anuluj") } },
+        )
     }
 }

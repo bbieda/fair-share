@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.fairshare.data.db.UserEntity
 import com.fairshare.data.model.Money
+import com.fairshare.ui.components.PersonAvatar
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.LetterAvatar
 import com.fairshare.ui.components.avatarColorsFor
@@ -421,7 +422,7 @@ private fun PersonChip(
 @Composable
 private fun PersonTotal(member: UserEntity, total: Long) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        LetterAvatar(initialOf(member.name), avatarColorsFor(member.id), size = 32.dp)
+        PersonAvatar(member.name, member.id, size = 32.dp)
         Column {
             Text(
                 if (member.isMe) "Ty" else member.name,

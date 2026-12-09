@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fairshare.data.AppSettings
 import com.fairshare.data.FairShareRepository
+import com.fairshare.data.PendingSettlement
 import com.fairshare.data.ai.AiClient
 import com.fairshare.data.ai.Insights
 import com.fairshare.data.db.ActivityItem
@@ -43,6 +44,8 @@ data class DashboardUiState(
     val people: List<PersonBalance> = emptyList(),
     val month: YearMonth = YearMonth.now(),
     val categories: List<CategoryTotal> = emptyList(),
+    /** Repayments the others recorded and I have to confirm or reject. */
+    val toConfirm: List<PendingSettlement> = emptyList(),
 ) {
     val owedToMe: Long get() = people.sumOf { it.balance.coerceAtLeast(0) }
     val iOwe: Long get() = people.sumOf { (-it.balance).coerceAtLeast(0) }
@@ -50,15 +53,24 @@ data class DashboardUiState(
     val monthShare: Long get() = categories.sumOf { it.total }
 }
 
-class DashboardViewModel(repository: FairShareRepository) : ViewModel() {
+class DashboardViewModel(private val repository: FairShareRepository) : ViewModel() {
     private val month = YearMonth.now()
 
     val state: StateFlow<DashboardUiState> = combine(
         repository.personBalances,
         repository.observeMyCategoryTotals(month),
-    ) { people, categories ->
-        DashboardUiState(people = people, month = month, categories = categories)
+        repository.pendingSettlements,
+    ) { people, categories, pending ->
+        DashboardUiState(people = people, month = month, categories = categories, toConfirm = pending.filter { it.awaitsMe })
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DashboardUiState(month = month))
+
+    fun confirm(item: PendingSettlement) {
+        viewModelScope.launch { repository.confirmSettlement(item.row.expenseId) }
+    }
+
+    fun reject(item: PendingSettlement) {
+        viewModelScope.launch { repository.rejectSettlement(item.row.expenseId) }
+    }
 }
 
 class ProfileViewModel(
@@ -81,13 +93,6 @@ class ProfileViewModel(
 
     fun updatePaymentDetails(details: String) {
         viewModelScope.launch { repository.updatePaymentDetails(details) }
-    }
-
-    fun updateCurrency(currency: String) {
-        viewModelScope.launch {
-            repository.updateCurrency(currency)
-            Money.currencyCode = currency
-        }
     }
 
     /** Saves a picture from the gallery or from the camera as the profile photo. */
@@ -201,17 +206,42 @@ class RozliczViewModel(
     val lines: StateFlow<List<SettlementLine>> = repository.settlementLines
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    /** Records a full or partial repayment. [onError] gets a message the screen can show. */
+    /** Repayments waiting for confirmation: mine to answer and the ones I recorded. */
+    val pending: StateFlow<List<PendingSettlement>> = repository.pendingSettlements
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /**
+     * Records a full or partial repayment; with someone who has an account it waits for their confirmation.
+     * [onError] gets a message the screen can show.
+     */
     fun settle(line: SettlementLine, amountGrosze: Long, onError: (String) -> Unit = {}) {
         viewModelScope.launch {
             try {
-                repository.settleUp(line.groupId, line.userId, amountGrosze)
-                val title = if (line.balance < 0) "Spłata zapisana" else "Rozliczenie zapisane"
-                app.notifyIfEnabled(settings, title, "${line.name} · ${Money.format(amountGrosze)}")
+                val waiting = repository.settleUp(line.groupId, line.userId, amountGrosze)
+                val title = when {
+                    waiting -> "Spłata czeka na potwierdzenie"
+                    line.balance < 0 -> "Spłata zapisana"
+                    else -> "Rozliczenie zapisane"
+                }
+                val text = if (waiting) "${line.name} musi potwierdzić ${Money.format(amountGrosze)}" else "${line.name} · ${Money.format(amountGrosze)}"
+                app.notifyIfEnabled(settings, title, text)
             } catch (e: IllegalArgumentException) {
                 onError(e.message ?: "Nie udało się zapisać spłaty")
             }
         }
+    }
+
+    fun confirm(item: PendingSettlement) {
+        viewModelScope.launch { repository.confirmSettlement(item.row.expenseId) }
+    }
+
+    fun reject(item: PendingSettlement) {
+        viewModelScope.launch { repository.rejectSettlement(item.row.expenseId) }
+    }
+
+    /** Takes back a repayment I recorded that the other side has not confirmed yet. */
+    fun cancel(item: PendingSettlement) {
+        viewModelScope.launch { repository.deleteExpense(item.row.expenseId) }
     }
 
     /** Only for people without an account (the screen does not offer it for the others). */
@@ -358,5 +388,19 @@ class AktywnoscViewModel(private val repository: FairShareRepository) : ViewMode
 
     fun markRead(id: Long) {
         viewModelScope.launch { repository.markActivitySeen(id) }
+    }
+
+    /** How many entries were deleted from the list; "Przywróć" brings them back. */
+    val hidden: StateFlow<Int> = repository.hiddenActivityCount
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
+    /** Deletes entries from the list on this phone (the others in the group keep theirs). */
+    fun delete(ids: List<Long>) {
+        viewModelScope.launch { repository.hideActivity(ids) }
+    }
+
+    /** Brings deleted entries back: [ids] ("Cofnij"), or all of them when null ("Przywróć"). */
+    fun restore(ids: List<Long>? = null) {
+        viewModelScope.launch { repository.restoreActivity(ids) }
     }
 }

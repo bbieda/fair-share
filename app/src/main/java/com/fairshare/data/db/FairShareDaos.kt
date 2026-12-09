@@ -55,16 +55,32 @@ interface UserDao {
 
     @Query("SELECT * FROM users WHERE id IN (:ids)")
     suspend fun getByIds(ids: Collection<Long>): List<UserEntity>
+
+    /** People whose photo on the server is not the one on this phone yet (new, changed or never downloaded). */
+    @Query(
+        """
+        SELECT * FROM users
+        WHERE remotePhotoId IS NOT NULL AND (photoUri IS NULL OR photoUri NOT LIKE '%?v=' || remotePhotoId)
+        """
+    )
+    suspend fun getPhotosToDownload(): List<UserEntity>
+
+    /** Profile photos on this phone, for the avatars of other people. */
+    @Query("SELECT id AS userId, photoUri AS photoUri FROM users WHERE photoUri IS NOT NULL")
+    fun observePhotos(): Flow<List<UserPhoto>>
 }
 
-/** Members of one group with what each paid minus what each owes there (> 0: the others owe them). */
+/**
+ * Members of one group with what each paid minus what each owes there (> 0: the others owe them).
+ * Here and in every balance below, a repayment waiting for confirmation (awaitingUserId) does not count yet.
+ */
 private const val MEMBER_BALANCES = """
     SELECT u.id AS userId, u.name AS name, u.isMe AS isMe, u.uid AS uid, u.hasAccount AS hasAccount,
         COALESCE((SELECT SUM(e.amount) FROM expenses e
-            WHERE e.groupId = :groupId AND e.payerId = u.id), 0)
+            WHERE e.groupId = :groupId AND e.payerId = u.id AND e.awaitingUserId IS NULL), 0)
         - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
             INNER JOIN expenses e ON e.id = s.expenseId
-            WHERE e.groupId = :groupId AND s.userId = u.id), 0) AS balance
+            WHERE e.groupId = :groupId AND s.userId = u.id AND e.awaitingUserId IS NULL), 0) AS balance
     FROM users u
     INNER JOIN group_members m ON m.userId = u.id
     WHERE m.groupId = :groupId
@@ -97,10 +113,10 @@ interface GroupDao {
             (SELECT COUNT(*) FROM group_members m WHERE m.groupId = g.id) AS memberCount,
             (SELECT COUNT(*) FROM expenses e WHERE e.groupId = g.id) AS expenseCount,
             COALESCE((SELECT SUM(e.amount) FROM expenses e
-                WHERE e.groupId = g.id AND e.payerId = :meId), 0)
+                WHERE e.groupId = g.id AND e.payerId = :meId AND e.awaitingUserId IS NULL), 0)
             - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
                 INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = g.id AND s.userId = :meId), 0) AS myBalance
+                WHERE e.groupId = g.id AND s.userId = :meId AND e.awaitingUserId IS NULL), 0) AS myBalance
         FROM friend_groups g
         ORDER BY g.archived, g.createdAt DESC
         """
@@ -130,10 +146,10 @@ interface GroupDao {
     @Query(
         """
         SELECT COALESCE((SELECT SUM(e.amount) FROM expenses e
-                WHERE e.groupId = :groupId AND e.payerId = :userId), 0)
+                WHERE e.groupId = :groupId AND e.payerId = :userId AND e.awaitingUserId IS NULL), 0)
             - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
                 INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = :groupId AND s.userId = :userId), 0)
+                WHERE e.groupId = :groupId AND s.userId = :userId AND e.awaitingUserId IS NULL), 0)
         """
     )
     suspend fun getMemberBalance(groupId: Long, userId: Long): Long
@@ -159,10 +175,10 @@ interface GroupDao {
         SELECT g.id AS groupId, g.name AS groupName, u.id AS userId, u.uid AS uid, u.name AS name, u.isMe AS isMe,
             u.paymentDetails AS paymentDetails, u.hasAccount AS hasAccount,
             COALESCE((SELECT SUM(e.amount) FROM expenses e
-                WHERE e.groupId = g.id AND e.payerId = u.id), 0)
+                WHERE e.groupId = g.id AND e.payerId = u.id AND e.awaitingUserId IS NULL), 0)
             - COALESCE((SELECT SUM(s.amount) FROM expense_shares s
                 INNER JOIN expenses e ON e.id = s.expenseId
-                WHERE e.groupId = g.id AND s.userId = u.id), 0) AS balance
+                WHERE e.groupId = g.id AND s.userId = u.id AND e.awaitingUserId IS NULL), 0) AS balance
         FROM friend_groups g
         INNER JOIN group_members m ON m.groupId = g.id
         INNER JOIN users u ON u.id = m.userId
@@ -243,6 +259,38 @@ interface ExpenseDao {
     @Query("SELECT userId FROM expense_shares WHERE expenseId = :expenseId")
     suspend fun getShareUserIds(expenseId: Long): List<Long>
 
+    /** Repayments waiting for the other side's confirmation, newest first. One share each: the receiver. */
+    @Query(
+        """
+        SELECT e.id AS expenseId, e.groupId AS groupId, g.name AS groupName, e.amount AS amount,
+            e.payerId AS payerId, p.name AS payerName, s.userId AS receiverId, r.name AS receiverName,
+            e.awaitingUserId AS awaitingUserId, e.createdAt AS createdAt
+        FROM expenses e
+        INNER JOIN friend_groups g ON g.id = e.groupId
+        INNER JOIN users p ON p.id = e.payerId
+        INNER JOIN expense_shares s ON s.expenseId = e.id
+        INNER JOIN users r ON r.id = s.userId
+        WHERE e.isSettlement = 1 AND e.awaitingUserId IS NOT NULL
+        ORDER BY e.createdAt DESC, e.id DESC
+        """
+    )
+    fun observePendingSettlements(): Flow<List<PendingSettlementRow>>
+
+    /** What [payerId] recorded as paid to [receiverId] in a group and is still waiting for confirmation. */
+    @Query(
+        """
+        SELECT COALESCE(SUM(e.amount), 0) FROM expenses e
+        INNER JOIN expense_shares s ON s.expenseId = e.id
+        WHERE e.groupId = :groupId AND e.isSettlement = 1 AND e.awaitingUserId IS NOT NULL
+          AND e.payerId = :payerId AND s.userId = :receiverId
+        """
+    )
+    suspend fun getPendingSettlementSum(groupId: Long, payerId: Long, receiverId: Long): Long
+
+    /** The repayment was confirmed: from now on it counts. */
+    @Query("UPDATE expenses SET awaitingUserId = NULL WHERE id = :expenseId")
+    suspend fun markConfirmed(expenseId: Long)
+
     @Query(
         """
         SELECT e.id AS id, e.description AS description, e.category AS category,
@@ -253,7 +301,10 @@ interface ExpenseDao {
             (SELECT COUNT(*) FROM expense_shares s WHERE s.expenseId = e.id) AS participantCount,
             e.isSettlement AS isSettlement,
             (SELECT COUNT(*) FROM expense_items i WHERE i.expenseId = e.id) AS itemCount,
-            (SELECT GROUP_CONCAT(s.userId) FROM expense_shares s WHERE s.expenseId = e.id) AS shareUserIds
+            (SELECT GROUP_CONCAT(s.userId) FROM expense_shares s WHERE s.expenseId = e.id) AS shareUserIds,
+            e.awaitingUserId AS awaitingUserId,
+            (SELECT w.name FROM users w WHERE w.id = e.awaitingUserId) AS awaitingName,
+            COALESCE((SELECT w.isMe FROM users w WHERE w.id = e.awaitingUserId), 0) AS awaitingIsMe
         FROM expenses e
         INNER JOIN users u ON u.id = e.payerId
         WHERE e.groupId = :groupId
@@ -443,13 +494,28 @@ interface ActivityLogDao {
             a.seen AS seen, a.involvesMe AS involvesMe, a.timestamp AS timestamp
         FROM activity_logs a
         LEFT JOIN friend_groups g ON g.id = a.groupId
+        WHERE a.hidden = 0
         ORDER BY a.timestamp DESC, a.id DESC
         """
     )
     fun observeItems(): Flow<List<ActivityItem>>
 
-    @Query("SELECT COUNT(*) FROM activity_logs WHERE seen = 0")
+    @Query("SELECT COUNT(*) FROM activity_logs WHERE seen = 0 AND hidden = 0")
     fun observeUnreadCount(): Flow<Int>
+
+    /** Deletes an entry from the list on this phone (it stays on the server and on the others' phones). */
+    @Query("UPDATE activity_logs SET hidden = 1, seen = 1 WHERE id IN (:ids)")
+    suspend fun hide(ids: List<Long>)
+
+    /** Brings deleted entries back to the list ("Cofnij" right after deleting them). */
+    @Query("UPDATE activity_logs SET hidden = 0 WHERE id IN (:ids)")
+    suspend fun unhide(ids: List<Long>)
+
+    @Query("UPDATE activity_logs SET hidden = 0 WHERE hidden = 1")
+    suspend fun unhideAll()
+
+    @Query("SELECT COUNT(*) FROM activity_logs WHERE hidden = 1")
+    fun observeHiddenCount(): Flow<Int>
 
     @Query("UPDATE activity_logs SET seen = 1")
     suspend fun markAllSeen()

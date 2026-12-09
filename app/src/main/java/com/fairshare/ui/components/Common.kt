@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -47,12 +48,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.fairshare.ui.rememberProfilePhoto
 import com.fairshare.ui.theme.AvatarColors
 import com.fairshare.ui.theme.Negative
 import com.fairshare.ui.theme.Positive
 
 /** The phone owner's profile photo, provided once at the top of the app. null = no photo. */
 val LocalProfilePhoto = compositionLocalOf<Bitmap?> { null }
+
+/** Profile photos on this phone by person id ([com.fairshare.data.FairShareRepository.photos]). */
+val LocalPersonPhotos = compositionLocalOf<Map<Long, String>> { emptyMap() }
 
 /** Screen title row with the profile button on the right. */
 @Composable
@@ -179,6 +184,30 @@ fun ProfileButton(onClick: () -> Unit = {}) {
         } else {
             Icon(Icons.Outlined.Person, contentDescription = "Profil i ustawienia")
         }
+    }
+}
+
+/** A person's profile photo when this phone has it (synced from the server), otherwise their initial. */
+@Composable
+fun PersonAvatar(
+    name: String,
+    userId: Long,
+    modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+) {
+    val photo by rememberProfilePhoto(LocalPersonPhotos.current[userId])
+    val bitmap = photo
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = name,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape),
+        )
+    } else {
+        LetterAvatar(initialOf(name), avatarColorsFor(userId), modifier, size)
     }
 }
 

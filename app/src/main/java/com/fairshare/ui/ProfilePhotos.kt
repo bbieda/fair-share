@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.produceState
@@ -31,11 +32,15 @@ object ProfilePhotos {
         return stored(dest)
     }
 
+    /** Decoded photos by their stored path ("?v=" included, so a new photo is a new entry): lists show many. */
+    private val cache = LruCache<String, Bitmap>(40)
+
     fun load(stored: String?): Bitmap? {
         val path = stored?.substringBefore('?')?.takeIf { it.isNotBlank() && it != "bitmap_cache" } ?: return null
+        cache.get(stored)?.let { return it }
         val file = File(path)
         if (!file.isFile) return null
-        return BitmapFactory.decodeFile(file.absolutePath)
+        return BitmapFactory.decodeFile(file.absolutePath)?.also { cache.put(stored, it) }
     }
 
     fun delete(context: Context) {

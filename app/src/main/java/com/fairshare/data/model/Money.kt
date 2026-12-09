@@ -1,8 +1,5 @@
 package com.fairshare.data.model
 
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import java.math.BigDecimal
 import java.math.RoundingMode
 
@@ -11,10 +8,10 @@ object Money {
     private const val NBSP = ' '
 
     /**
-     * Updated from the profile so every screen formats with the chosen currency.
-     * It is Compose state, so screens redraw when the currency changes.
+     * Every amount is in złoty. There is no currency setting: amounts are stored without a currency, so choosing
+     * another one would only change the symbol next to the same numbers.
      */
-    var currencyCode: String by mutableStateOf("PLN")
+    const val currencyCode: String = "PLN"
 
     /**
      * Parses user input like "12", "12,5", "12.50", "1 234,99" into grosze.
@@ -32,21 +29,13 @@ object Money {
     }
 
     /** 123456 -> "1 234,56 zł" (non-breaking spaces). Sign is kept for negatives. */
-    fun format(grosze: Long, withCurrency: Boolean = true, currency: String = currencyCode): String {
+    fun format(grosze: Long, withCurrency: Boolean = true): String {
         val abs = BigDecimal.valueOf(grosze).abs().movePointLeft(2).setScale(2)
         val (whole, fraction) = abs.toPlainString().split('.')
         val grouped = whole.reversed().chunked(3).joinToString(NBSP.toString()).reversed()
         val sign = if (grosze < 0) "-" else ""
         val text = "$sign$grouped,$fraction"
-        return if (withCurrency) "$text$NBSP${symbol(currency)}" else text
-    }
-
-    fun symbol(currency: String): String = when (currency.uppercase()) {
-        "EUR" -> "€"
-        "USD" -> "$"
-        "GBP" -> "£"
-        "CZK" -> "Kč"
-        else -> "zł"
+        return if (withCurrency) "$text${NBSP}zł" else text
     }
 
     /** Plain "12,50" for amount fields. */

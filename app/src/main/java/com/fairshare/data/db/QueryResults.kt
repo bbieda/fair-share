@@ -62,6 +62,31 @@ data class ExpenseListRow(
     val itemCount: Int = 0,
     /** Local ids of the people with a share, comma-separated ("3,7"), for filtering by person. */
     val shareUserIds: String? = null,
+    /** A repayment waiting for this person's confirmation: it does not count yet. */
+    val awaitingUserId: Long? = null,
+    val awaitingName: String? = null,
+    val awaitingIsMe: Boolean = false,
+)
+
+/** A repayment waiting for the other side's confirmation: [payerId] says they paid [receiverId] [amount]. */
+data class PendingSettlementRow(
+    val expenseId: Long,
+    val groupId: Long,
+    val groupName: String,
+    val amount: Long,
+    val payerId: Long,
+    val payerName: String,
+    val receiverId: Long,
+    val receiverName: String,
+    /** Who has to confirm it: the side that did not record it. */
+    val awaitingUserId: Long,
+    val createdAt: Long,
+)
+
+/** A profile photo on this phone ([UserEntity.photoUri]). */
+data class UserPhoto(
+    val userId: Long,
+    val photoUri: String,
 )
 
 /** One participant's part of an expense, for the details dialog. */
@@ -120,7 +145,12 @@ data class SettlementLine(
     val paymentDetails: String? = null,
     /** True when the person uses the app: then they set their payment details themselves. */
     val hasAccount: Boolean = false,
-)
+    /** Part of [balance] already recorded as paid and waiting for the other side's confirmation. */
+    val pending: Long = 0,
+) {
+    /** What can still be recorded as paid: the balance minus what waits for confirmation. */
+    val left: Long get() = (kotlin.math.abs(balance) - pending).coerceAtLeast(0)
+}
 
 /** Spending on one day, in grosze. date is LocalDate.toEpochDay(). */
 data class DayTotal(

@@ -99,7 +99,6 @@ fun ProfilScreen(
 
     var editingName by rememberSaveable { mutableStateOf(false) }
     var editingPayment by rememberSaveable { mutableStateOf(false) }
-    var editingCurrency by rememberSaveable { mutableStateOf(false) }
     var showPhotoOptions by rememberSaveable { mutableStateOf(false) }
     var showTheme by rememberSaveable { mutableStateOf(false) }
     var showCategories by rememberSaveable { mutableStateOf(false) }
@@ -145,7 +144,6 @@ fun ProfilScreen(
     ProfilContent(
         name = me?.name ?: "",
         paymentDetails = me?.paymentDetails.orEmpty(),
-        currency = me?.defaultCurrency ?: "PLN",
         photo = photo,
         theme = theme,
         notificationsOn = notifications,
@@ -154,7 +152,6 @@ fun ProfilScreen(
         onEditName = { editingName = true },
         onEditPhoto = { showPhotoOptions = true },
         onEditPayment = { editingPayment = true },
-        onEditCurrency = { editingCurrency = true },
         onToggleNotifications = { enabled ->
             val needsPermission = enabled && Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -246,17 +243,6 @@ fun ProfilScreen(
         )
     }
 
-    if (editingCurrency) {
-        CurrencySelectionDialog(
-            currentCurrency = me?.defaultCurrency ?: "PLN",
-            onDismiss = { editingCurrency = false },
-            onSelect = { currency ->
-                viewModel.updateCurrency(currency)
-                editingCurrency = false
-            },
-        )
-    }
-
     if (showTheme) {
         ThemeDialog(
             current = theme,
@@ -306,7 +292,6 @@ fun ProfilScreen(
 private fun ProfilContent(
     name: String,
     paymentDetails: String,
-    currency: String,
     photo: android.graphics.Bitmap?,
     theme: String,
     notificationsOn: Boolean,
@@ -315,7 +300,6 @@ private fun ProfilContent(
     onEditName: () -> Unit = {},
     onEditPhoto: () -> Unit = {},
     onEditPayment: () -> Unit = {},
-    onEditCurrency: () -> Unit = {},
     onToggleNotifications: (Boolean) -> Unit = {},
     onEditCategories: () -> Unit = {},
     onEditTheme: () -> Unit = {},
@@ -379,12 +363,6 @@ private fun ProfilContent(
         }
 
         SettingsSection("Rozliczenia")
-        ListRow(
-            Icons.Outlined.Payments,
-            "Waluta domyślna",
-            supporting = "$currency, waluta rozliczeń",
-            onClick = onEditCurrency,
-        )
         ListRow(
             Icons.Outlined.AccountBalance,
             "Dane do spłat",
@@ -700,49 +678,6 @@ private fun CategoriesDialog(
 }
 
 @Composable
-private fun CurrencySelectionDialog(
-    currentCurrency: String,
-    onDismiss: () -> Unit,
-    onSelect: (String) -> Unit,
-) {
-    val currencies = listOf(
-        "PLN" to "PLN, złoty polski",
-        "EUR" to "EUR, euro",
-        "USD" to "USD, dolar amerykański",
-        "GBP" to "GBP, funt brytyjski",
-        "CZK" to "CZK, korona czeska",
-    )
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Wybierz domyślną walutę") },
-        text = {
-            Column {
-                currencies.forEach { (code, label) ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelect(code) }
-                            .padding(vertical = 12.dp, horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = if (code == currentCurrency) FontWeight.Bold else FontWeight.Normal,
-                            color = if (code == currentCurrency) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Anuluj") }
-        },
-    )
-}
-
-@Composable
 private fun SettingsSection(title: String) {
     Text(
         title,
@@ -762,7 +697,6 @@ private fun ProfilPreview() {
             ProfilContent(
                 name = "Oskar",
                 paymentDetails = "BLIK: 500 600 700",
-                currency = "PLN",
                 photo = null,
                 theme = AppSettings.THEME_DARK,
                 notificationsOn = false,

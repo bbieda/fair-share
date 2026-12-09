@@ -26,7 +26,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ItemNameEntity::class,
         InsightEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 abstract class FairShareDatabase : RoomDatabase() {
@@ -46,7 +46,7 @@ abstract class FairShareDatabase : RoomDatabase() {
             Room.databaseBuilder(context.applicationContext, FairShareDatabase::class.java, FILE_NAME)
                 // Up to version 5 the data was local only; it is not carried over to the server
                 .fallbackToDestructiveMigrationFrom(1, 2, 3, 4, 5)
-                .addMigrations(MIGRATION_6_7)
+                .addMigrations(MIGRATION_6_7, MIGRATION_7_8)
                 .build()
 
         /** 7: product category of receipt items, the dictionary of item names and the spending summaries (docs/ai.md). */
@@ -63,6 +63,18 @@ abstract class FairShareDatabase : RoomDatabase() {
                         "`createdAt` INTEGER NOT NULL, `periodStart` INTEGER NOT NULL, `periodEnd` INTEGER NOT NULL, " +
                         "`title` TEXT NOT NULL, `body` TEXT NOT NULL, `model` TEXT NOT NULL, `manual` INTEGER NOT NULL)"
                 )
+            }
+        }
+
+        /**
+         * 8: repayments confirmed by the other side, profile photos from the server, activity entries the user
+         * deleted (docs/chmura.md).
+         */
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `expenses` ADD COLUMN `awaitingUserId` INTEGER")
+                db.execSQL("ALTER TABLE `users` ADD COLUMN `remotePhotoId` TEXT")
+                db.execSQL("ALTER TABLE `activity_logs` ADD COLUMN `hidden` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }
