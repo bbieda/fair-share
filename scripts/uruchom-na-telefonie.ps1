@@ -1,8 +1,10 @@
 # Builds FairShare (debug), installs it on an Android phone connected by USB and starts it.
 #
 #   scripts\uruchom-na-telefonie.bat          double-click: build + install + start
-#   scripts\zapisz-log.bat                    after a test: saves the app's log from the phone to phone-log.txt
-#                                             and copies new scans (photo + reading, debug builds) to skany\
+#   scripts\zapisz-log.bat                    after a test: saves the app's log from the phone to phone-log.txt,
+#                                             new scans (photo + reading) to skany\ and the app's database to
+#                                             debug-db\ (debug builds)
+#   scripts\sprawdz-gemini.bat                checks the AI models: our server -> Google (docs/ai.md)
 #   powershell -File scripts\uruchom-na-telefonie.ps1 -NoBuild    install the last build again
 #   powershell -File scripts\uruchom-na-telefonie.ps1 -Clean      clean build
 #
@@ -76,7 +78,7 @@ if ($SaveLog) {
     $serial = Get-Phone
     $out = Join-Path $root "phone-log.txt"
     # lines of the scanner, crashes and ML Kit since the app was last started by this script
-    $pattern = 'FairShareScan|AndroidRuntime|FATAL|com\.fairshare|MlKit|mlkit|TextRecognizer|Vision'
+    $pattern = 'FairShareScan|FairShareAI|AndroidRuntime|FATAL|com\.fairshare|MlKit|mlkit|TextRecognizer|Vision'
     & $adb -s $serial logcat -d -v threadtime 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match $pattern } |
         Out-File $out -Encoding utf8
     Write-Host "Zapisano log telefonu: $out ($((Get-Content $out).Count) linii)."
@@ -91,14 +93,43 @@ if ($SaveLog) {
         foreach ($name in $new) { & $adb -s $serial pull "$remote/$name" $local *> $null }
     }
     Write-Host "Skany na telefonie: $($names.Count), skopiowano nowych: $($new.Count) -> $local"
+
+    # the app's database (debug builds can be read with run-as): item names from the model, summaries, expenses.
+    # Copied whole each time to debug-db\ (not in git: it holds your groups and expenses).
+    $dbLocal = Join-Path $root "debug-db"
+    New-Item -ItemType Directory -Force $dbLocal | Out-Null
+    $copied = 0
+    foreach ($name in @("fairshare.db", "fairshare.db-wal", "fairshare.db-shm")) {
+        $tmp = "/data/local/tmp/fs-$name"
+        & $adb -s $serial shell "run-as com.fairshare cat databases/$name > $tmp 2>/dev/null" *> $null
+        & $adb -s $serial pull $tmp (Join-Path $dbLocal $name) *> $null
+        if ($LASTEXITCODE -eq 0) { $copied++ }
+        & $adb -s $serial shell "rm -f $tmp" *> $null
+    }
+    Write-Host "Baza aplikacji: skopiowano $copied z 3 plikow -> $dbLocal"
     exit 0
 }
 
+# ---- Server: sync and the scanner's AI step go through it; the Gemini key is only there, never in the APK ----
+$apiUrl = $null
+foreach ($file in @($props, (Join-Path $root "gradle.properties"))) {
+    if ($apiUrl -or -not (Test-Path $file)) { continue }
+    $line = Get-Content $file | Where-Object { $_ -match '^\s*fairshare\.apiUrl\s*=\s*\S' } | Select-Object -First 1
+    if ($line) { $apiUrl = (($line -replace '^\s*fairshare\.apiUrl\s*=\s*', '') -replace '\\:', ':').Trim() }
+}
+if (-not $apiUrl) {
+    Say "Brak adresu serwera (fairshare.apiUrl): bez synchronizacji, skaner tylko z ML Kit + regulami."
+} else {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $null = Invoke-WebRequest -Uri "$($apiUrl)?action=ping" -UseBasicParsing -TimeoutSec 15
+        Say "Serwer $apiUrl odpowiada. Gemini idzie przez serwer (klucz jest tylko tam); test: scripts\sprawdz-gemini.bat"
+    } catch {
+        Say "UWAGA: serwer $apiUrl nie odpowiada ($($_.Exception.Message)). Aplikacja zadziala, ale bez synchronizacji i Gemini."
+    }
+}
+
 # ---- Build ----
-$geminiInProps = (Test-Path $props) -and ((Get-Content $props) -match '^\s*gemini\.apiKey\s*=\s*\S')
-if ($geminiInProps) { Say "Klucz Gemini: z local.properties (gemini.apiKey). Skaner uzyje AI, gdy suma sie nie zgadza." }
-elseif ($env:GEMINI_API_KEY) { Say "Klucz Gemini: ze zmiennej GEMINI_API_KEY. Skaner uzyje AI, gdy suma sie nie zgadza." }
-else { Say "Brak klucza Gemini: skaner zadziala tylko z ML Kit + regulami (opis w docs\skaner.md)." }
 
 $apk = Join-Path $root "app\build\outputs\apk\debug\app-debug.apk"
 if (-not $NoBuild) {

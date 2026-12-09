@@ -7,6 +7,11 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
+/**
+ * Local copy of the user's data on the server (docs/chmura.md), plus the queue of changes not sent yet.
+ * Since version 6 (sync with the server) older databases are dropped: the data lives on the server now and
+ * the old local-only ids cannot be matched with it.
+ */
 @Database(
     entities = [
         UserEntity::class,
@@ -17,8 +22,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ActivityLogEntity::class,
         ExpenseItemEntity::class,
         ExpenseItemShareEntity::class,
+        PendingOpEntity::class,
+        ItemNameEntity::class,
+        InsightEntity::class,
     ],
-    version = 5,
+    version = 7,
     exportSchema = true,
 )
 abstract class FairShareDatabase : RoomDatabase() {
@@ -26,6 +34,9 @@ abstract class FairShareDatabase : RoomDatabase() {
     abstract fun groupDao(): GroupDao
     abstract fun expenseDao(): ExpenseDao
     abstract fun activityLogDao(): ActivityLogDao
+    abstract fun pendingOpDao(): PendingOpDao
+    abstract fun itemNameDao(): ItemNameDao
+    abstract fun insightDao(): InsightDao
 
     companion object {
         /** File name of the SQLite database: /data/data/com.fairshare/databases/fairshare.db */
@@ -33,52 +44,26 @@ abstract class FairShareDatabase : RoomDatabase() {
 
         fun build(context: Context): FairShareDatabase =
             Room.databaseBuilder(context.applicationContext, FairShareDatabase::class.java, FILE_NAME)
-                .addCallback(SeedCallback)
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
-                // Only for very old test databases (1 and 2); from 3 on the user's data is kept
-                .fallbackToDestructiveMigration()
+                // Up to version 5 the data was local only; it is not carried over to the server
+                .fallbackToDestructiveMigrationFrom(1, 2, 3, 4, 5)
+                .addMigrations(MIGRATION_6_7)
                 .build()
 
-        /** Runs once, when the file is created: adds the phone owner ("Ty"). */
-        private object SeedCallback : RoomDatabase.Callback() {
-            override fun onCreate(db: SupportSQLiteDatabase) {
-                db.execSQL(INSERT_ME, arrayOf<Any>(DEFAULT_MY_NAME, System.currentTimeMillis()))
-            }
-        }
-
-        /** Adds the "involvesMe" flag to the activity log. Old rows count as "involves me". */
-        private val MIGRATION_3_4 = object : Migration(3, 4) {
+        /** 7: product category of receipt items, the dictionary of item names and the spending summaries (docs/ai.md). */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE activity_logs ADD COLUMN involvesMe INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `expense_items` ADD COLUMN `category` TEXT")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `item_names` (`store` TEXT NOT NULL, `raw` TEXT NOT NULL, " +
+                        "`name` TEXT NOT NULL, `category` TEXT, `fromUser` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`store`, `raw`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `insights` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `periodStart` INTEGER NOT NULL, `periodEnd` INTEGER NOT NULL, " +
+                        "`title` TEXT NOT NULL, `body` TEXT NOT NULL, `model` TEXT NOT NULL, `manual` INTEGER NOT NULL)"
+                )
             }
         }
-
-        /**
-         * Adds the tables for expenses split by receipt items. The SQL is what Room generates for
-         * [ExpenseItemEntity] and [ExpenseItemShareEntity] (see schemas/.../5.json): Room checks the tables against
-         * the entities when the database opens, so change both together.
-         */
-        private val MIGRATION_4_5 = object : Migration(4, 5) {
-            override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS `expense_items` (" +
-                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `expenseId` INTEGER NOT NULL, " +
-                        "`name` TEXT NOT NULL, `price` INTEGER NOT NULL, `position` INTEGER NOT NULL, " +
-                        "FOREIGN KEY(`expenseId`) REFERENCES `expenses`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
-                )
-                db.execSQL("CREATE INDEX IF NOT EXISTS `index_expense_items_expenseId` ON `expense_items` (`expenseId`)")
-                db.execSQL(
-                    "CREATE TABLE IF NOT EXISTS `expense_item_shares` (" +
-                        "`itemId` INTEGER NOT NULL, `userId` INTEGER NOT NULL, `amount` INTEGER NOT NULL, " +
-                        "PRIMARY KEY(`itemId`, `userId`), " +
-                        "FOREIGN KEY(`itemId`) REFERENCES `expense_items`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE , " +
-                        "FOREIGN KEY(`userId`) REFERENCES `users`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
-                )
-                db.execSQL("CREATE INDEX IF NOT EXISTS `index_expense_item_shares_userId` ON `expense_item_shares` (`userId`)")
-            }
-        }
-
-        const val DEFAULT_MY_NAME = "Ty"
-        private const val INSERT_ME = "INSERT INTO users (name, isMe, defaultCurrency, createdAt) VALUES (?, 1, 'PLN', ?)"
     }
 }

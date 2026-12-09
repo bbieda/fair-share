@@ -24,6 +24,24 @@ data class MemberBalance(
     val isMe: Boolean,
     /** Paid minus owed inside one group. */
     val balance: Long,
+    /** Shared with the server: orders ties the same way on every phone ([com.fairshare.data.model.DebtSimplifier]). */
+    val uid: String = "",
+    /** False for someone added by name: then any member can rename them. */
+    val hasAccount: Boolean = false,
+)
+
+/** One member of one group with their balance there; all groups at once, for simplifying debts per group. */
+data class GroupMemberBalance(
+    val groupId: Long,
+    val groupName: String,
+    val userId: Long,
+    val uid: String,
+    val name: String,
+    val isMe: Boolean,
+    val paymentDetails: String?,
+    val hasAccount: Boolean,
+    /** Paid minus owed inside this group. */
+    val balance: Long,
 )
 
 data class ExpenseListRow(
@@ -42,6 +60,8 @@ data class ExpenseListRow(
     val isSettlement: Boolean = false,
     /** Receipt items stored with the expense; 0 unless it was split by items. */
     val itemCount: Int = 0,
+    /** Local ids of the people with a share, comma-separated ("3,7"), for filtering by person. */
+    val shareUserIds: String? = null,
 )
 
 /** One participant's part of an expense, for the details dialog. */
@@ -65,9 +85,31 @@ data class ExpenseItemRow(
     val sharerCount: Int,
     /** The phone owner's part of this item (0 when they do not share it). */
     val myAmount: Long,
+    /** [com.fairshare.data.model.ItemCategory] key, null when unknown. */
+    val category: String? = null,
 )
 
-/** Net between the phone owner and one person inside one group. > 0: they owe me. */
+/** My part of the receipt items with one name in a period, for the spending summary. */
+data class ItemTotal(
+    val name: String,
+    val category: String?,
+    val total: Long,
+    /** How many times it was bought. */
+    val count: Int,
+)
+
+/** Spending of one group in a period and my share of it, for the spending summary. */
+data class GroupTotal(
+    val groupName: String,
+    val total: Long,
+    val mine: Long,
+    val count: Int,
+)
+
+/**
+ * What the phone owner pays one person or gets from them inside one group, after the group's debts were simplified
+ * ([com.fairshare.data.model.DebtSimplifier]). > 0: they owe me.
+ */
 data class SettlementLine(
     val userId: Long,
     val name: String,
@@ -76,6 +118,8 @@ data class SettlementLine(
     val balance: Long,
     /** How the other person wants to be paid (account number, BLIK...). */
     val paymentDetails: String? = null,
+    /** True when the person uses the app: then they set their payment details themselves. */
+    val hasAccount: Boolean = false,
 )
 
 /** Spending on one day, in grosze. date is LocalDate.toEpochDay(). */
@@ -121,4 +165,9 @@ data class ActivityItem(
     val seen: Boolean,
     val involvesMe: Boolean,
     val timestamp: Long,
+)
+
+data class IdUid(
+    val id: Long,
+    val uid: String,
 )

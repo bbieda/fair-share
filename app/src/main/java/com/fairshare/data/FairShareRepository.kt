@@ -14,22 +14,29 @@ import com.fairshare.data.db.ExpenseShareEntity
 import com.fairshare.data.db.ExpenseShareRow
 import com.fairshare.data.db.FairShareDatabase
 import com.fairshare.data.db.GroupEntity
+import com.fairshare.data.db.GroupMemberBalance
 import com.fairshare.data.db.GroupMemberEntity
 import com.fairshare.data.db.GroupSummary
 import com.fairshare.data.db.MemberBalance
 import com.fairshare.data.db.PersonBalance
 import com.fairshare.data.db.SettlementLine
 import com.fairshare.data.db.UserEntity
+import com.fairshare.data.model.DebtSimplifier
 import com.fairshare.data.model.ExpenseCategory
+import com.fairshare.data.model.InviteCodes
 import com.fairshare.data.model.Money
-import kotlinx.coroutines.Dispatchers
+import com.fairshare.data.model.NetBalance
+import com.fairshare.data.model.Transfer
+import com.fairshare.data.sync.Ops
+import com.fairshare.data.sync.enqueue
+import com.fairshare.data.sync.json
+import com.fairshare.data.sync.jsonArray
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlin.math.abs
@@ -38,17 +45,34 @@ import kotlin.math.abs
  * One receipt item of an expense split by items: [shares] says who pays how much of it (user id -> grosze),
  * and sums to [price]. See [com.fairshare.data.model.ItemSplit].
  */
-data class ExpenseItemInput(val name: String, val price: Long, val shares: Map<Long, Long>)
+data class ExpenseItemInput(
+    val name: String,
+    val price: Long,
+    val shares: Map<Long, Long>,
+    /** [com.fairshare.data.model.ItemCategory] key from the item-name model, null when not known. */
+    val category: String? = null,
+)
+
+/** Who pays whom in one group after simplifying its debts; the same plan on every phone of the group. */
+fun List<MemberBalance>.simplifiedTransfers(): List<Transfer> =
+    DebtSimplifier.transfers(map { NetBalance(it.userId, it.uid, it.balance) })
 
 /** Everything the details dialog shows about one expense beyond its list row. */
 data class ExpenseDetails(
     val shares: List<ExpenseShareRow>,
-    /** Empty unless the expense was split by receipt items. */
+    /** Empty unless the expense was split by items. */
     val items: List<ExpenseItemRow>,
 )
 
+/**
+ * The only place the UI reads and writes data. Writes go to the local database at once (the app works offline)
+ * and, in the same transaction, into the queue of changes for the server; [onLocalChange] then asks for a sync.
+ */
 @OptIn(ExperimentalCoroutinesApi::class)
-class FairShareRepository(private val db: FairShareDatabase) {
+class FairShareRepository(
+    private val db: FairShareDatabase,
+    private val onLocalChange: () -> Unit = {},
+) {
     private val users = db.userDao()
     private val groups = db.groupDao()
     private val expenses = db.expenseDao()
@@ -56,42 +80,80 @@ class FairShareRepository(private val db: FairShareDatabase) {
 
     // ---------- Users & Profile ----------
 
+    /** The logged-in person; emits once the account is on this phone (right after logging in). */
     val me: Flow<UserEntity> = users.observeMe().filterNotNull()
     private val meId: Flow<Long> = me.map { it.id }.distinctUntilChanged()
     val allUsers: Flow<List<UserEntity>> = users.observeAll()
 
-    suspend fun requireMeId(): Long =
-        users.getMe()?.id ?: users.insert(UserEntity(name = FairShareDatabase.DEFAULT_MY_NAME, isMe = true))
+    private suspend fun requireMe(): UserEntity = users.getMe() ?: throw IllegalStateException("Nie jesteś zalogowany")
+
+    suspend fun requireMeId(): Long = requireMe().id
 
     suspend fun renameMe(name: String) {
         val clean = name.cleanName() ?: return
-        val meUser = users.getMe() ?: return
-        users.update(meUser.copy(name = clean))
-        logActivity("PROFILE_UPDATE", "Zmieniono imię na $clean")
+        updateProfile("Zmieniono imię na $clean") { it.copy(name = clean) }
     }
 
     suspend fun updatePaymentDetails(details: String) {
-        val meUser = users.getMe() ?: return
-        users.update(meUser.copy(paymentDetails = details.trim().ifEmpty { null }))
-        logActivity("PROFILE_UPDATE", "Zaktualizowano dane do spłat")
+        updateProfile("Zaktualizowano dane do spłat") { it.copy(paymentDetails = details.trim().ifEmpty { null }) }
     }
 
     suspend fun updateCurrency(currency: String) {
-        val meUser = users.getMe() ?: return
-        users.update(meUser.copy(defaultCurrency = currency))
-        logActivity("PROFILE_UPDATE", "Zmieniono domyślną walutę na $currency")
+        updateProfile("Zmieniono domyślną walutę na $currency") { it.copy(defaultCurrency = currency) }
     }
 
+    private suspend fun updateProfile(logText: String, change: (UserEntity) -> UserEntity) {
+        write {
+            val updated = change(requireMe())
+            users.update(updated)
+            db.enqueue(
+                Ops.UPDATE_PROFILE,
+                json("name" to updated.name, "payment_details" to updated.paymentDetails, "default_currency" to updated.defaultCurrency),
+            )
+            logActivity("PROFILE_UPDATE", logText)
+        }
+    }
+
+    /** The profile photo stays on this phone (it is not sent to the server). */
     suspend fun updatePhotoUri(photoUri: String?) {
-        val meUser = users.getMe() ?: return
-        users.update(meUser.copy(photoUri = photoUri))
-        val text = if (photoUri == null) "Usunięto zdjęcie profilowe" else "Zaktualizowano zdjęcie profilowe"
-        logActivity("PROFILE_UPDATE", text)
+        write {
+            users.update(requireMe().copy(photoUri = photoUri))
+            logActivity("PROFILE_UPDATE", if (photoUri == null) "Usunięto zdjęcie profilowe" else "Zaktualizowano zdjęcie profilowe")
+        }
     }
 
-    /** Payment details (account number, BLIK...) of any person, e.g. a friend I have to pay back. */
-    suspend fun updatePersonPaymentDetails(userId: Long, details: String) {
-        users.setPaymentDetails(userId, details.trim().ifEmpty { null })
+    /**
+     * Payment details (account number, BLIK...) of a friend I have to pay back. Only for people without an
+     * account: those with one set them in their own profile. Returns false when that is the case.
+     */
+    suspend fun updatePersonPaymentDetails(userId: Long, details: String): Boolean {
+        val person = users.getById(userId) ?: return false
+        if (person.isMe) {
+            updatePaymentDetails(details)
+            return true
+        }
+        if (person.hasAccount) return false
+        val clean = details.trim().ifEmpty { null }
+        write {
+            users.setPaymentDetails(userId, clean)
+            db.enqueue(Ops.UPDATE_PERSON, json("person_id" to person.uid, "payment_details" to clean))
+        }
+        return true
+    }
+
+    /**
+     * Renames someone added by name (people with an account name themselves; the server refuses it for them).
+     * The new name shows in every group the person is in, on every phone.
+     */
+    suspend fun renamePerson(groupId: Long, userId: Long, name: String) {
+        val clean = name.cleanName() ?: return
+        write {
+            val person = users.getById(userId) ?: return@write
+            if (person.isMe || person.hasAccount || person.name == clean) return@write
+            users.update(person.copy(name = clean))
+            db.enqueue(Ops.UPDATE_PERSON, json("person_id" to person.uid, "name" to clean))
+            logActivity("RENAME_PERSON", "${person.name} to teraz $clean", groupId, involved = listOf(userId))
+        }
     }
 
     // ---------- Activity Logs ----------
@@ -101,20 +163,39 @@ class FairShareRepository(private val db: FairShareDatabase) {
     /** Activity log rows with the group name, newest first. */
     val activityItems: Flow<List<ActivityItem>> = activityLogs.observeItems()
 
-    suspend fun logActivity(
+    /**
+     * Adds an entry to the feed; it goes to the server too, so the other members of [groupId] see it.
+     * [involved]: local ids of the people it concerns (for "Dotyczy mnie"); null = only me.
+     * Call inside [write].
+     */
+    private suspend fun logActivity(
         actionType: String,
         description: String,
         groupId: Long? = null,
-        involvesMe: Boolean = true,
+        involved: Collection<Long>? = null,
     ) {
-        activityLogs.insert(
-            ActivityLogEntity(
-                groupId = groupId,
-                actionType = actionType,
-                description = description,
-                timestamp = System.currentTimeMillis(),
-                involvesMe = involvesMe,
-            )
+        val me = requireMe()
+        val involvedIds = involved ?: listOf(me.id)
+        val entry = ActivityLogEntity(
+            groupId = groupId,
+            actionType = actionType,
+            description = description,
+            seen = true,
+            timestamp = System.currentTimeMillis(),
+            involvesMe = groupId == null || me.id in involvedIds,
+        )
+        activityLogs.insert(entry)
+        val involvedUids = users.getByIds(involvedIds).map { it.uid }
+        db.enqueue(
+            Ops.ADD_ACTIVITY,
+            json(
+                "id" to entry.uid,
+                "group_id" to groupId?.let { groups.getGroup(it)?.uid },
+                "type" to actionType,
+                "description" to description,
+                "involves" to jsonArray(involvedUids) { it },
+                "created_at" to entry.timestamp,
+            ),
         )
     }
 
@@ -128,51 +209,110 @@ class FairShareRepository(private val db: FairShareDatabase) {
 
     suspend fun createGroup(name: String): Long {
         val clean = requireNotNull(name.cleanName()) { "Nazwa grupy nie może być pusta" }
-        return db.withTransaction {
-            val groupId = groups.insert(GroupEntity(name = clean))
+        return write {
+            val group = GroupEntity(name = clean, inviteCode = InviteCodes.generate())
+            val groupId = groups.insert(group)
             groups.insertMember(GroupMemberEntity(groupId = groupId, userId = requireMeId()))
+            db.enqueue(
+                Ops.CREATE_GROUP,
+                json("id" to group.uid, "name" to clean, "invite_code" to group.inviteCode, "created_at" to group.createdAt),
+            )
             logActivity("CREATE_GROUP", "Utworzono grupę „$clean”", groupId)
             groupId
         }
     }
 
+    /**
+     * Adds a person by name. Someone with that name I already know (from another group) is reused; otherwise a
+     * new person without an account is created, who can take over this entry when joining with the group code.
+     */
     suspend fun addMemberByName(groupId: Long, name: String): Long {
         val clean = requireNotNull(name.cleanName()) { "Imię nie może być puste" }
-        return db.withTransaction {
-            val userId = users.findOtherByName(clean)?.id ?: users.insert(UserEntity(name = clean))
-            // Adding someone who is already in the group must not create a second log entry
-            if (userId !in groups.getMemberIds(groupId)) {
-                groups.insertMember(GroupMemberEntity(groupId = groupId, userId = userId))
-                logActivity("ADD_MEMBER", "Dodano $clean do grupy", groupId)
-            }
+        val known = users.findOtherByName(clean)
+        if (known != null) {
+            addMember(groupId, known.id)
+            return known.id
+        }
+        return write {
+            val group = requireNotNull(groups.getGroup(groupId)) { "Nie ma takiej grupy" }
+            val person = UserEntity(name = clean)
+            val userId = users.insert(person)
+            groups.insertMember(GroupMemberEntity(groupId = groupId, userId = userId))
+            db.enqueue(Ops.ADD_PERSON, json("group_id" to group.uid, "person_id" to person.uid, "name" to clean))
+            logActivity("ADD_MEMBER", "Dodano $clean do grupy", groupId)
             userId
         }
     }
 
     suspend fun addMember(groupId: Long, userId: Long) {
-        db.withTransaction {
-            if (userId in groups.getMemberIds(groupId)) return@withTransaction
+        write {
+            if (userId in groups.getMemberIds(groupId)) return@write
+            val group = groups.getGroup(groupId) ?: return@write
+            val person = users.getById(userId) ?: return@write
             groups.insertMember(GroupMemberEntity(groupId = groupId, userId = userId))
-            val name = users.getById(userId)?.name ?: "osobę"
-            logActivity("ADD_MEMBER", "Dodano $name do grupy", groupId)
+            db.enqueue(Ops.ADD_MEMBER, json("group_id" to group.uid, "person_id" to person.uid))
+            logActivity("ADD_MEMBER", "Dodano ${person.name} do grupy", groupId)
         }
+    }
+
+    /**
+     * Takes [userId] out of the group, or me: leaving it, and the group disappears from this phone. Only with a zero
+     * balance in the group (the server checks it too), so nobody else's balance changes; their past expenses stay.
+     * Returns false when the balance is not zero.
+     */
+    suspend fun removeMember(groupId: Long, userId: Long): Boolean = write {
+        val group = groups.getGroup(groupId) ?: return@write true
+        val person = users.getById(userId) ?: return@write true
+        if (userId !in groups.getMemberIds(groupId)) return@write true
+        if (groups.getMemberBalance(groupId, userId) != 0L) return@write false
+        val leaving = person.isMe
+        val description = if (leaving) "Opuszczenie grupy „${group.name}”" else "${person.name} nie należy już do grupy"
+        // Not through logActivity: the server writes this entry (same uid) only when the removal goes through
+        val entry = ActivityLogEntity(
+            groupId = if (leaving) null else groupId,
+            actionType = if (leaving) "LEAVE_GROUP" else "REMOVE_MEMBER",
+            description = description,
+            seen = true,
+        )
+        activityLogs.insert(entry)
+        db.enqueue(
+            Ops.REMOVE_MEMBER,
+            json(
+                "group_id" to group.uid,
+                "person_id" to person.uid,
+                "activity_id" to entry.uid,
+                "description" to description,
+                "created_at" to entry.timestamp,
+            ),
+        )
+        if (leaving) groups.deleteGroup(groupId) else groups.deleteMember(groupId, userId)
+        true
     }
 
     suspend fun findGroup(groupId: Long): GroupEntity? = groups.getGroup(groupId)
 
     suspend fun renameGroup(groupId: Long, name: String) {
         val clean = requireNotNull(name.cleanName()) { "Nazwa grupy nie może być pusta" }
-        val group = groups.getGroup(groupId) ?: return
-        groups.update(group.copy(name = clean))
-        logActivity("RENAME_GROUP", "Zmieniono nazwę grupy na „$clean”", groupId)
+        write {
+            val group = groups.getGroup(groupId) ?: return@write
+            saveGroup(group.copy(name = clean))
+            logActivity("RENAME_GROUP", "Zmieniono nazwę grupy na „$clean”", groupId)
+        }
     }
 
     suspend fun setArchived(groupId: Long, archived: Boolean) {
-        val group = groups.getGroup(groupId) ?: return
-        if (group.archived == archived) return
-        groups.update(group.copy(archived = archived))
-        val action = if (archived) "Zarchiwizowano grupę „${group.name}”" else "Przywrócono grupę „${group.name}”"
-        logActivity("ARCHIVE_GROUP", action, groupId)
+        write {
+            val group = groups.getGroup(groupId) ?: return@write
+            if (group.archived == archived) return@write
+            saveGroup(group.copy(archived = archived))
+            val action = if (archived) "Zarchiwizowano grupę „${group.name}”" else "Przywrócono grupę „${group.name}”"
+            logActivity("ARCHIVE_GROUP", action, groupId)
+        }
+    }
+
+    private suspend fun saveGroup(group: GroupEntity) {
+        groups.update(group)
+        db.enqueue(Ops.UPDATE_GROUP, json("id" to group.uid, "name" to group.name, "archived" to group.archived))
     }
 
     // ---------- Expenses & Settlements ----------
@@ -208,7 +348,8 @@ class FairShareRepository(private val db: FairShareDatabase) {
             require(perUser.filterValues { it != 0L } == shares) { "Pozycje muszą sumować się do udziałów osób" }
         }
 
-        return db.withTransaction {
+        return write {
+            val group = requireNotNull(groups.getGroup(groupId)) { "Nie ma takiej grupy" }
             val members = groups.getMemberIds(groupId).toSet()
             require(payerId in members) { "Płacący nie należy do grupy" }
             require(members.containsAll(shares.keys)) { "Ktoś z podziału nie należy do grupy" }
@@ -217,30 +358,62 @@ class FairShareRepository(private val db: FairShareDatabase) {
             val cleanDesc = description.trim().ifEmpty {
                 ExpenseCategory.fromKey(cleanCategory)?.label ?: cleanCategory ?: if (isSettlement) "Rozliczenie" else "Wydatek"
             }
-            val expenseId = expenses.insertExpense(
-                ExpenseEntity(
-                    groupId = groupId,
-                    payerId = payerId,
-                    amount = amount,
-                    description = cleanDesc,
-                    category = cleanCategory,
-                    date = date.toEpochDay(),
-                    isSettlement = isSettlement,
-                )
+            val expense = ExpenseEntity(
+                groupId = groupId,
+                payerId = payerId,
+                amount = amount,
+                description = cleanDesc,
+                category = cleanCategory,
+                date = date.toEpochDay(),
+                isSettlement = isSettlement,
             )
+            val expenseId = expenses.insertExpense(expense)
             expenses.insertShares(
-                shares.map { (userId, share) ->
-                    ExpenseShareEntity(expenseId = expenseId, userId = userId, amount = share)
-                }
+                shares.map { (userId, share) -> ExpenseShareEntity(expenseId = expenseId, userId = userId, amount = share) }
             )
+            val itemNames = items.map { it.name.trim().ifEmpty { "Pozycja" } }
             items.forEachIndexed { position, item ->
                 val itemId = expenses.insertItem(
-                    ExpenseItemEntity(expenseId = expenseId, name = item.name.trim().ifEmpty { "Pozycja" }, price = item.price, position = position)
+                    ExpenseItemEntity(
+                        expenseId = expenseId,
+                        name = itemNames[position],
+                        price = item.price,
+                        position = position,
+                        category = item.category,
+                    )
                 )
                 expenses.insertItemShares(
                     item.shares.map { (userId, part) -> ExpenseItemShareEntity(itemId = itemId, userId = userId, amount = part) }
                 )
             }
+
+            val uidOf = users.getByIds(members).associate { it.id to it.uid }
+            fun sharesJson(map: Map<Long, Long>) = jsonArray(map.entries) { (userId, part) -> json("person_id" to uidOf.getValue(userId), "amount" to part) }
+            db.enqueue(
+                Ops.ADD_EXPENSE,
+                json(
+                    "id" to expense.uid,
+                    "group_id" to group.uid,
+                    "payer_id" to uidOf.getValue(payerId),
+                    "amount" to amount,
+                    "description" to cleanDesc,
+                    "category" to cleanCategory,
+                    "day" to expense.date,
+                    "is_settlement" to isSettlement,
+                    "created_at" to expense.createdAt,
+                    "shares" to sharesJson(shares),
+                    "items" to jsonArray(items.indices) { position ->
+                        json(
+                            "name" to itemNames[position],
+                            "price" to items[position].price,
+                            "position" to position,
+                            "category" to items[position].category,
+                            "shares" to sharesJson(items[position].shares),
+                        )
+                    },
+                ),
+            )
+
             val action = if (isSettlement) "SETTLEMENT" else "ADD_EXPENSE"
             val payerName = users.getById(payerId)?.name ?: "Ktoś"
             val text = if (isSettlement) {
@@ -248,25 +421,27 @@ class FairShareRepository(private val db: FairShareDatabase) {
             } else {
                 "Dodano wydatek „$cleanDesc” · $payerName zapłacił(a) ${Money.format(amount)}"
             }
-            val myId = requireMeId()
-            logActivity(action, text, groupId, involvesMe = payerId == myId || myId in shares.keys)
+            logActivity(action, text, groupId, involved = shares.keys + payerId)
             expenseId
         }
     }
 
     /**
-     * Records a repayment between me and [otherUserId] inside one group.
-     * The balance is read again from the database, so a stale screen cannot record a wrong amount.
-     * [amountGrosze] may be the full debt or a part of it.
+     * Records a repayment between me and [otherUserId] inside one group, following the group's simplified plan
+     * ([simplifiedTransfers]): only a transfer that plan has between us, up to its amount.
+     * The balances are read again from the database, so a stale screen cannot record a wrong amount.
+     * [amountGrosze] may be the full amount or a part of it.
      */
     suspend fun settleUp(groupId: Long, otherUserId: Long, amountGrosze: Long) {
         require(amountGrosze > 0) { "Kwota rozliczenia musi być większa od zera" }
-        db.withTransaction {
+        write {
             val myId = requireMeId()
-            val signedBalance = expenses.getPairBalance(groupId, myId, otherUserId)
-            require(signedBalance != 0L) { "Z tą osobą nie ma już nic do rozliczenia" }
-            require(abs(signedBalance) >= amountGrosze) { "Kwota jest większa niż saldo w tej grupie" }
-            val iOweThem = signedBalance < 0
+            val transfer = groups.getMemberBalances(groupId).simplifiedTransfers().firstOrNull {
+                (it.fromUserId == myId && it.toUserId == otherUserId) || (it.fromUserId == otherUserId && it.toUserId == myId)
+            }
+            requireNotNull(transfer) { "Z tą osobą nie ma już nic do rozliczenia" }
+            require(transfer.amount >= amountGrosze) { "Kwota jest większa niż saldo w tej grupie" }
+            val iOweThem = transfer.fromUserId == myId
             val payerId = if (iOweThem) myId else otherUserId
             val shareUserId = if (iOweThem) otherUserId else myId
             val otherName = users.getById(otherUserId)?.name ?: "osobę"
@@ -292,12 +467,14 @@ class FairShareRepository(private val db: FairShareDatabase) {
         )
 
     suspend fun deleteExpense(expenseId: Long) {
-        val expense = expenses.getExpense(expenseId) ?: return
-        val myId = requireMeId()
-        val involvesMe = expense.payerId == myId || myId in expenses.getShareUserIds(expenseId)
-        expenses.deleteExpense(expenseId)
-        val what = if (expense.isSettlement) "spłatę" else "wydatek"
-        logActivity("DELETE_EXPENSE", "Usunięto $what „${expense.description}”", expense.groupId, involvesMe)
+        write {
+            val expense = expenses.getExpense(expenseId) ?: return@write
+            val involved = expenses.getShareUserIds(expenseId) + expense.payerId
+            expenses.deleteExpense(expenseId)
+            db.enqueue(Ops.DELETE_EXPENSE, json("id" to expense.uid))
+            val what = if (expense.isSettlement) "spłatę" else "wydatek"
+            logActivity("DELETE_EXPENSE", "Usunięto $what „${expense.description}”", expense.groupId, involved)
+        }
     }
 
     suspend fun buildExpensesCsv(): String {
@@ -320,10 +497,49 @@ class FairShareRepository(private val db: FairShareDatabase) {
 
     // ---------- Balances & Statistics ----------
 
-    val personBalances: Flow<List<PersonBalance>> = meId.flatMapLatest { expenses.observePersonBalances(it) }
+    private val allMemberBalances: Flow<List<GroupMemberBalance>> = groups.observeAllMemberBalances()
 
-    val settlementLines: Flow<List<SettlementLine>> =
-        meId.flatMapLatest { expenses.observeSettlementLines(it) }.map { lines -> lines.filter { it.balance != 0L } }
+    /**
+     * What I pay and get back, per group and person, after simplifying each group's debts: in a group of three or
+     * more I may pay someone I never shared an expense with, but there are fewer transfers.
+     */
+    val settlementLines: Flow<List<SettlementLine>> = allMemberBalances.map(::settlementLinesOf)
+
+    /** Everyone sharing a group with me and what we owe each other in total, following the same plan. */
+    val personBalances: Flow<List<PersonBalance>> = allMemberBalances.map { rows ->
+        val lines = settlementLinesOf(rows)
+        rows.filter { !it.isMe }
+            .groupBy { it.userId }
+            .map { (userId, memberships) ->
+                PersonBalance(
+                    userId = userId,
+                    name = memberships.first().name,
+                    balance = lines.filter { it.userId == userId }.sumOf { it.balance },
+                    groupNames = memberships.joinToString(", ") { it.groupName },
+                )
+            }
+            .sortedWith(compareByDescending<PersonBalance> { abs(it.balance) }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    }
+
+    private fun settlementLinesOf(rows: List<GroupMemberBalance>): List<SettlementLine> =
+        rows.groupBy { it.groupId }.values.flatMap { members ->
+            val me = members.firstOrNull { it.isMe } ?: return@flatMap emptyList<SettlementLine>()
+            val byId = members.associateBy { it.userId }
+            DebtSimplifier.transfers(members.map { NetBalance(it.userId, it.uid, it.balance) })
+                .filter { it.fromUserId == me.userId || it.toUserId == me.userId }
+                .map { transfer ->
+                    val other = byId.getValue(if (transfer.fromUserId == me.userId) transfer.toUserId else transfer.fromUserId)
+                    SettlementLine(
+                        userId = other.userId,
+                        name = other.name,
+                        groupId = other.groupId,
+                        groupName = other.groupName,
+                        balance = if (transfer.toUserId == me.userId) transfer.amount else -transfer.amount,
+                        paymentDetails = other.paymentDetails,
+                        hasAccount = other.hasAccount,
+                    )
+                }
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { line: SettlementLine -> line.name }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.groupName })
 
     fun observeMyCategoryTotals(month: YearMonth, groupId: Long = -1L): Flow<List<CategoryTotal>> =
         meId.flatMapLatest {
@@ -345,9 +561,11 @@ class FairShareRepository(private val db: FairShareDatabase) {
 
     val unreadActivityCount: Flow<Int> = activityLogs.observeUnreadCount()
 
-    suspend fun deleteAllData() {
-        withContext(Dispatchers.IO) { db.clearAllTables() }
-        requireMeId()
+    /** A local change and its queue entry in one transaction, then a sync in the background. */
+    private suspend fun <T> write(block: suspend () -> T): T {
+        val result = db.withTransaction { block() }
+        onLocalChange()
+        return result
     }
 
     private fun String.cleanName(): String? = trim().replace(Regex("\\s+"), " ").takeIf { it.isNotEmpty() }

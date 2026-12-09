@@ -5,35 +5,47 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import java.util.UUID
 
 /*
  * SQLite tables (file: fairshare.db in the app's private databases folder).
  *
  * All money amounts are stored as Long in grosze (1 zł = 100), never as Double,
  * so splitting and summing never loses a grosz to rounding.
+ *
+ * The database is a copy of what the user's groups hold on the server (docs/chmura.md). Local ids (Long) stay
+ * on this phone and are what the UI uses; `uid` is the id shared with the server and the other phones.
  */
 
-/** A person. Exactly one row has isMe = true: the owner of the phone ("Ty"). */
+/**
+ * A person. Exactly one row has isMe = true: the logged-in account. [hasAccount] is false for someone added
+ * by name who does not use the app (yet); such a person can be taken over when they join the group.
+ */
 @Entity(
     tableName = "users",
-    indices = [Index("name")],
+    indices = [Index("name"), Index("uid", unique = true)],
 )
 data class UserEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uid: String = UUID.randomUUID().toString(),
     val name: String,
     val isMe: Boolean = false,
     val photoUri: String? = null,
     val paymentDetails: String? = null,
     val defaultCurrency: String = "PLN",
+    val hasAccount: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
 )
 
 /** A group of friends sharing costs (a trip, a flat, ...). */
-@Entity(tableName = "friend_groups")
+@Entity(tableName = "friend_groups", indices = [Index("uid", unique = true)])
 data class GroupEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uid: String = UUID.randomUUID().toString(),
     val name: String,
     val archived: Boolean = false,
+    /** Code others join with, e.g. "K7MQ-2XPA" (stored without the dash). The server may replace it. */
+    val inviteCode: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
 )
 
@@ -80,10 +92,11 @@ data class GroupMemberEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("groupId"), Index("payerId"), Index("date")],
+    indices = [Index("groupId"), Index("payerId"), Index("date"), Index("uid", unique = true)],
 )
 data class ExpenseEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uid: String = UUID.randomUUID().toString(),
     val groupId: Long,
     val payerId: Long,
     /** Total in grosze. */
@@ -149,6 +162,8 @@ data class ExpenseItemEntity(
     val price: Long,
     /** Order on the receipt, from 0. */
     val position: Int,
+    /** Product category from the item-name model ([com.fairshare.data.model.ItemCategory] key), null when typed by hand. */
+    val category: String? = null,
 )
 
 /**
@@ -181,13 +196,14 @@ data class ExpenseItemShareEntity(
     val amount: Long,
 )
 
-/** Activity logs table. */
+/** Activity feed: my own changes and, after a sync, what the others did in my groups. `seen` stays on this phone. */
 @Entity(
     tableName = "activity_logs",
-    indices = [Index("timestamp"), Index("groupId")],
+    indices = [Index("timestamp"), Index("groupId"), Index("uid", unique = true)],
 )
 data class ActivityLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val uid: String = UUID.randomUUID().toString(),
     val groupId: Long? = null,
     val actionType: String,
     val description: String,
@@ -195,4 +211,53 @@ data class ActivityLogEntity(
     val timestamp: Long = System.currentTimeMillis(),
     /** True when the phone owner paid or has a share in it (used by the "Dotyczy mnie" filter). */
     @ColumnInfo(defaultValue = "1") val involvesMe: Boolean = true,
+)
+
+/**
+ * Dictionary of receipt item names (docs/ai.md): how a line printed by a store ("PomKoktajl 0,5kg") is named in the
+ * app ("Pomidory koktajlowe 0,5 kg") and which product category it is. Filled by the item-name model and by the
+ * user's own corrections, which always win; a line already here is never sent to the model again. Only on this
+ * phone, like a keyboard's dictionary.
+ */
+@Entity(tableName = "item_names", primaryKeys = ["store", "raw"])
+data class ItemNameEntity(
+    /** Store name normalized by [com.fairshare.data.ai.ItemPolisher.key], "" when the receipt had none. */
+    val store: String,
+    /** The line as read from the receipt, normalized the same way. */
+    val raw: String,
+    val name: String,
+    val category: String?,
+    /** Typed by the user: the model never replaces it. */
+    val fromUser: Boolean,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+/** One spending summary written by the summary model (docs/ai.md). Only on this phone. */
+@Entity(tableName = "insights")
+data class InsightEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+    /** First and last day it covers, LocalDate.toEpochDay(). */
+    val periodStart: Long,
+    val periodEnd: Long,
+    /** Short headline, also the notification text. */
+    val title: String,
+    /** JSON written by [com.fairshare.data.ai.InsightWriter]: {"summary": "...", "tips": [{"text", "saving"}]}. */
+    val body: String,
+    /** Which model wrote it. */
+    val model: String,
+    /** True for "Podsumuj teraz"; the weekly one is automatic. */
+    val manual: Boolean,
+)
+
+/**
+ * A change made on this phone that the server has not confirmed yet (the offline queue). [type] is one of
+ * [com.fairshare.data.sync.Ops], [payload] its JSON. Sent in [id] order; removed once the server answered.
+ */
+@Entity(tableName = "pending_ops")
+data class PendingOpEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val type: String,
+    val payload: String,
+    val createdAt: Long = System.currentTimeMillis(),
 )

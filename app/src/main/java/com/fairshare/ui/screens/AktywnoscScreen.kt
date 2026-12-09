@@ -16,9 +16,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Label
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.GroupAdd
+import androidx.compose.material.icons.outlined.GroupRemove
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.PersonRemove
+import androidx.compose.material.icons.outlined.SyncProblem
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Receipt
@@ -150,7 +155,14 @@ private fun styleOf(actionType: String): ActionStyle = when (actionType) {
     "RENAME_GROUP" -> ActionStyle("Zmiana nazwy", Icons.Outlined.Edit, "OTHER")
     "ARCHIVE_GROUP" -> ActionStyle("Archiwum", Icons.Outlined.Archive, "OTHER")
     "PROFILE_UPDATE" -> ActionStyle("Profil", Icons.Outlined.Person, "OTHER")
-    else -> ActionStyle(actionType, Icons.AutoMirrored.Outlined.Label, "OTHER")
+    "JOIN_GROUP" -> ActionStyle("Dołączenie do grupy", Icons.Outlined.GroupAdd, "FUN")
+    "RENAME_PERSON" -> ActionStyle("Zmiana imienia", Icons.Outlined.Edit, "OTHER")
+    "REMOVE_MEMBER" -> ActionStyle("Usunięcie z grupy", Icons.Outlined.PersonRemove, "TRANSPORT")
+    "LEAVE_GROUP" -> ActionStyle("Wyjście z grupy", Icons.AutoMirrored.Outlined.Logout, "TRANSPORT")
+    "REMOVED_FROM_GROUP" -> ActionStyle("Usunięcie z grupy", Icons.Outlined.GroupRemove, "TRANSPORT")
+    "SYNC_REJECTED" -> ActionStyle("Błąd synchronizacji", Icons.Outlined.SyncProblem, "OTHER")
+    // a type from a newer version of the app: never show the raw code
+    else -> ActionStyle("Zmiana", Icons.AutoMirrored.Outlined.Label, "OTHER")
 }
 
 @Composable
