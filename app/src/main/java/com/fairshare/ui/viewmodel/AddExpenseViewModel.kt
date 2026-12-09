@@ -146,6 +146,14 @@ class AddExpenseViewModel(
         error = null
     }
 
+    fun applyRandomPayer(userId: Long) {
+        payerId = userId
+        splitMode = SplitMode.EQUAL
+        participantIds = setOf(userId)
+        customShares = emptyMap()
+        error = null
+    }
+
     fun toggleParticipant(userId: Long) {
         participantIds = if (userId in participantIds) {
             customShares = customShares - userId

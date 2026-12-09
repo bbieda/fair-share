@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Percent
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Casino
 import androidx.compose.material.icons.outlined.Receipt
 import androidx.compose.material3.Button
 import androidx.compose.material3.DatePicker
@@ -61,6 +62,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fairshare.data.model.ExpenseCategory
 import com.fairshare.data.model.Money
 import com.fairshare.ui.components.AppFilterChip
+import com.fairshare.ui.components.SpinWheelDialog
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.LetterAvatar
 import com.fairshare.ui.components.ListRow
@@ -92,6 +94,7 @@ fun DodajWydatekScreen(
     var payerMenuOpen by remember { mutableStateOf(false) }
     var categoryMenuOpen by remember { mutableStateOf(false) }
     var datePickerOpen by remember { mutableStateOf(false) }
+    var spinWheelOpen by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         Column(
@@ -197,6 +200,17 @@ fun DodajWydatekScreen(
                     onClick = { if (vm.members.isNotEmpty()) payerMenuOpen = true },
                 )
                 DropdownMenu(expanded = payerMenuOpen, onDismissRequest = { payerMenuOpen = false }) {
+                    if (vm.members.size >= 2) {
+                        DropdownMenuItem(
+                            text = { Text("Losuj (koło fortuny)") },
+                            leadingIcon = { Icon(Icons.Outlined.Casino, contentDescription = null) },
+                            onClick = {
+                                payerMenuOpen = false
+                                spinWheelOpen = true
+                            },
+                        )
+                        HorizontalDivider()
+                    }
                     vm.members.forEach { member ->
                         DropdownMenuItem(
                             text = { Text(if (member.isMe) "Ty" else member.name) },
@@ -387,6 +401,14 @@ fun DodajWydatekScreen(
             initial = vm.date,
             onDismiss = { datePickerOpen = false },
             onPicked = { vm.date = it },
+        )
+    }
+
+    if (spinWheelOpen) {
+        SpinWheelDialog(
+            members = vm.members,
+            onDismiss = { spinWheelOpen = false },
+            onResult = { vm.applyRandomPayer(it) },
         )
     }
 }
