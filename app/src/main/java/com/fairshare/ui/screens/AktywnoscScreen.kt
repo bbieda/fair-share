@@ -3,6 +3,7 @@ package com.fairshare.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,16 +29,31 @@ import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Receipt
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +74,7 @@ import com.fairshare.ui.components.dayLabelOf
 import com.fairshare.ui.theme.UnreadBackground
 import com.fairshare.ui.viewmodel.AktywnoscViewModel
 import com.fairshare.ui.viewmodel.AppViewModelProvider
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -70,75 +87,193 @@ fun AktywnoscScreen(
 ) {
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     val unread by viewModel.unread.collectAsStateWithLifecycle()
+    val hidden by viewModel.hidden.collectAsStateWithLifecycle()
     var filter by rememberSaveable { mutableIntStateOf(0) }
+    var confirmDeleteAll by rememberSaveable { mutableStateOf(false) }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    // Deletes and offers "Cofnij" for a few seconds; later the deleted entries come back with "Przywróć"
+    val delete: (List<Long>) -> Unit = { ids ->
+        viewModel.delete(ids)
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            val text = if (ids.size == 1) "Usunięto wpis" else "Usunięto wpisy: ${ids.size}"
+            val result = snackbar.showSnackbar(text, actionLabel = "Cofnij", duration = SnackbarDuration.Short)
+            if (result == SnackbarResult.ActionPerformed) viewModel.restore(ids)
+        }
+    }
 
     // 0 = everything, 1 = only entries that involve me
     val visible = if (filter == 1) logs.filter { it.involvesMe } else logs
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(top = 8.dp, bottom = 24.dp),
-    ) {
-        ScreenHeader(
-            "Aktywność",
-            modifier = Modifier.padding(horizontal = 16.dp),
-            onProfileClick = onOpenProfile,
-            actions = {
-                IconButton(
-                    onClick = viewModel::markAllRead,
-                    enabled = unread > 0,
-                    modifier = Modifier.size(44.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.DoneAll,
-                        contentDescription = "Oznacz wszystko jako przeczytane",
-                        tint = if (unread > 0) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
-        )
-
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(top = 8.dp, bottom = 24.dp),
         ) {
-            listOf("Wszystko", "Dotyczy mnie").forEachIndexed { index, label ->
-                AppFilterChip(label, selected = filter == index, onClick = { filter = index })
+            ScreenHeader(
+                "Aktywność",
+                modifier = Modifier.padding(horizontal = 16.dp),
+                onProfileClick = onOpenProfile,
+                actions = {
+                    IconButton(
+                        onClick = { confirmDeleteAll = true },
+                        enabled = visible.isNotEmpty(),
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.DeleteSweep,
+                            contentDescription = "Usuń wszystkie widoczne wpisy",
+                            tint = if (visible.isNotEmpty()) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = viewModel::markAllRead,
+                        enabled = unread > 0,
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.DoneAll,
+                            contentDescription = "Oznacz wszystko jako przeczytane",
+                            tint = if (unread > 0) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+            )
+
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf("Wszystko", "Dotyczy mnie").forEachIndexed { index, label ->
+                    AppFilterChip(label, selected = filter == index, onClick = { filter = index })
+                }
+            }
+
+            if (hidden > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Usunięte wpisy: $hidden",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { viewModel.restore() }) {
+                        Icon(Icons.Outlined.RestoreFromTrash, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Przywróć")
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            if (visible.isEmpty()) {
+                EmptyHint(
+                    if (logs.isEmpty()) "Brak aktywności. Dodaj wydatek albo grupę." else "Nic tu nie pasuje do filtra.",
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            } else {
+                Text(
+                    "Przesuń wpis w lewo, żeby go usunąć. Wpisy nie znikają same, a usunięte da się przywrócić.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+                // The list is sorted by time, so entries of one day are next to each other
+                visible.groupBy { dayLabelOf(it.timestamp) }.forEach { (day, items) ->
+                    Text(
+                        day,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .height(36.dp)
+                            .padding(top = 8.dp),
+                    )
+                    items.forEach { item ->
+                        // keyed: after a deletion the next entry must not take over the swiped state
+                        key(item.id) {
+                            DeletableActivityRow(
+                                item = item,
+                                onClick = {
+                                    if (!item.seen) viewModel.markRead(item.id)
+                                    item.groupId?.let(onOpenGroup)
+                                },
+                                onDelete = { delete(listOf(item.id)) },
+                            )
+                        }
+                    }
+                }
             }
         }
+        SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
+    }
 
-        Spacer(Modifier.height(8.dp))
-
-        if (visible.isEmpty()) {
-            EmptyHint(
-                if (logs.isEmpty()) "Brak aktywności. Dodaj wydatek albo grupę." else "Nic tu nie pasuje do filtra.",
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-        } else {
-            // The list is sorted by time, so entries of one day are next to each other
-            visible.groupBy { dayLabelOf(it.timestamp) }.forEach { (day, items) ->
+    if (confirmDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteAll = false },
+            title = { Text(if (filter == 1) "Usunąć wpisy, które Cię dotyczą?" else "Usunąć wszystkie wpisy?") },
+            text = {
                 Text(
-                    day,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .padding(horizontal = 16.dp)
-                        .height(36.dp)
-                        .padding(top = 8.dp),
+                    "Znikną z tego telefonu (${visible.size}). Inni w grupach dalej je widzą, a wydatki i salda " +
+                        "się nie zmieniają. Możesz je potem przywrócić."
                 )
-                items.forEach { item ->
-                    ActivityRow(
-                        item = item,
-                        onClick = {
-                            if (!item.seen) viewModel.markRead(item.id)
-                            item.groupId?.let(onOpenGroup)
-                        },
-                    )
-                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    delete(visible.map { it.id })
+                    confirmDeleteAll = false
+                }) { Text("Usuń", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteAll = false }) { Text("Anuluj") } },
+        )
+    }
+}
+
+/** An entry that is deleted by swiping it to the left (from this phone only). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DeletableActivityRow(item: ActivityItem, onClick: () -> Unit, onDelete: () -> Unit) {
+    val state = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) onDelete()
+            value == SwipeToDismissBoxValue.EndToStart
+        },
+    )
+    SwipeToDismissBox(
+        state = state,
+        enableDismissFromStartToEnd = false,
+        backgroundContent = {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.errorContainer)
+                    .padding(horizontal = 24.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.DeleteOutline,
+                    contentDescription = "Usuń",
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                )
             }
+        },
+    ) {
+        // opaque, so the red background shows only where the entry moved away
+        Box(Modifier.background(MaterialTheme.colorScheme.background)) {
+            ActivityRow(item = item, onClick = onClick)
         }
     }
 }
@@ -149,6 +284,8 @@ private data class ActionStyle(val title: String, val icon: ImageVector, val col
 private fun styleOf(actionType: String): ActionStyle = when (actionType) {
     "ADD_EXPENSE" -> ActionStyle("Nowy wydatek", Icons.Outlined.Receipt, "FOOD")
     "SETTLEMENT" -> ActionStyle("Spłata", Icons.Outlined.Payments, "GROCERIES")
+    "SETTLEMENT_CONFIRMED" -> ActionStyle("Spłata potwierdzona", Icons.Outlined.Payments, "GROCERIES")
+    "SETTLEMENT_REJECTED" -> ActionStyle("Spłata odrzucona", Icons.Outlined.Payments, "TRANSPORT")
     "DELETE_EXPENSE" -> ActionStyle("Usunięto", Icons.Outlined.DeleteOutline, "TRANSPORT")
     "CREATE_GROUP" -> ActionStyle("Nowa grupa", Icons.Outlined.Group, "HOME")
     "ADD_MEMBER" -> ActionStyle("Nowa osoba", Icons.Outlined.PersonAdd, "FUN")

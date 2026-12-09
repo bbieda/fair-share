@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fairshare.data.model.ExpenseCategory
 import com.fairshare.data.model.Money
+import com.fairshare.ui.components.PersonAvatar
 import com.fairshare.ui.components.AppFilterChip
 import com.fairshare.ui.components.SpinWheelDialog
 import com.fairshare.ui.components.BackHeader
@@ -462,7 +463,7 @@ private fun ItemsSplitSummary(vm: AddExpenseViewModel, onSplitItems: () -> Unit)
             vm.members.forEach { member ->
                 val count = vm.items.count { member.id in it.sharedBy }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    LetterAvatar(initialOf(member.name), avatarColorsFor(member.id), size = 28.dp)
+                    PersonAvatar(member.name, member.id, size = 28.dp)
                     Column(Modifier.weight(1f)) {
                         Text(if (member.isMe) "Ty" else member.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                         Text(

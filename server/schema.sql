@@ -22,6 +22,8 @@ CREATE TABLE fs_persons (
     name VARCHAR(100) NOT NULL,
     payment_details VARCHAR(500) NULL,
     default_currency CHAR(3) NOT NULL DEFAULT 'PLN',
+    -- the profile photo (fs_photos) changes its id with every new photo; NULL = none
+    photo_id CHAR(36) NULL,
     created_at BIGINT NOT NULL,
     version BIGINT NOT NULL,
     UNIQUE KEY uq_persons_account (account_id),
@@ -95,6 +97,8 @@ CREATE TABLE fs_expenses (
     category VARCHAR(100) NULL,
     day INT NOT NULL,
     is_settlement TINYINT(1) NOT NULL DEFAULT 0,
+    -- a repayment that counts only after this person (the other side) confirms it; NULL = counts
+    awaiting_id CHAR(36) NULL,
     created_by CHAR(36) NOT NULL,
     created_at BIGINT NOT NULL,
     deleted TINYINT(1) NOT NULL DEFAULT 0,
@@ -133,6 +137,14 @@ CREATE TABLE fs_expense_item_shares (
 
 -- Rate limits: failed logins per e-mail and per IP, new accounts per IP, Gemini calls per account and in total.
 -- Rows older than two days are deleted now and then by api.php.
+-- Profile photos (a small JPEG each), apart from fs_persons so a pull does not read them
+CREATE TABLE fs_photos (
+    person_id CHAR(36) NOT NULL PRIMARY KEY,
+    photo_id CHAR(36) NOT NULL,
+    data MEDIUMBLOB NOT NULL,
+    created_at BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE fs_rate_events (
     kind VARCHAR(20) NOT NULL,
     rkey VARCHAR(190) NOT NULL,

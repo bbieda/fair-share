@@ -21,6 +21,8 @@ header('X-Content-Type-Options: nosniff');
 /** 8 MB: a receipt photo for the Gemini proxy is ~1-2 MB as base64. */
 const MAX_BODY_BYTES = 8388608;
 const MAX_OPS_PER_PUSH = 500;
+/** A profile photo: the phone sends a 512 px JPEG, usually 30-80 KB. */
+const PHOTO_MAX_BYTES = 300 * 1024;
 const UUID_PATTERN = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/';
 /** Invite codes: no 0/O and 1/I/L, so a code read aloud or retyped from a screenshot still works. */
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -268,6 +270,8 @@ function person_json(array $p): array
         'payment_details' => $p['payment_details'],
         'default_currency' => $p['default_currency'],
         'has_account' => $p['account_id'] !== null,
+        // the profile photo itself comes from action=photo, only when this id changes
+        'photo_id' => $p['photo_id'],
         'created_at' => (int) $p['created_at'],
     ];
 }
@@ -421,8 +425,9 @@ function action_delete_account(PDO $pdo, array $auth, array $in): array
     require_password($pdo, $auth, (string) ($in['password'] ?? ''));
     $pdo->beginTransaction();
     $version = next_version($pdo);
-    q($pdo, 'UPDATE fs_persons SET account_id = NULL, payment_details = NULL, version = ? WHERE id = ?',
+    q($pdo, 'UPDATE fs_persons SET account_id = NULL, payment_details = NULL, photo_id = NULL, version = ? WHERE id = ?',
         [$version, $auth['person_id']]);
+    q($pdo, 'DELETE FROM fs_photos WHERE person_id = ?', [$auth['person_id']]);
     // the account's tokens go with it (ON DELETE CASCADE)
     q($pdo, 'DELETE FROM fs_accounts WHERE id = ?', [$auth['account_id']]);
     $pdo->commit();
@@ -566,11 +571,12 @@ function op_add_member(PDO $pdo, string $me, array $d, int $v)
 /** What [personId] paid in a group minus their shares in it, in grosze: > 0 the others owe them. */
 function person_balance(PDO $pdo, string $groupId, string $personId): int
 {
-    $paid = one($pdo, 'SELECT COALESCE(SUM(amount), 0) AS s FROM fs_expenses WHERE group_id = ? AND payer_id = ? AND deleted = 0',
-        [$groupId, $personId]);
+    $paid = one($pdo,
+        'SELECT COALESCE(SUM(amount), 0) AS s FROM fs_expenses
+         WHERE group_id = ? AND payer_id = ? AND deleted = 0 AND awaiting_id IS NULL', [$groupId, $personId]);
     $owed = one($pdo,
         'SELECT COALESCE(SUM(s.amount), 0) AS s FROM fs_expense_shares s INNER JOIN fs_expenses e ON e.id = s.expense_id
-         WHERE e.group_id = ? AND s.person_id = ? AND e.deleted = 0', [$groupId, $personId]);
+         WHERE e.group_id = ? AND s.person_id = ? AND e.deleted = 0 AND e.awaiting_id IS NULL', [$groupId, $personId]);
     return (int) $paid['s'] - (int) $owed['s'];
 }
 
@@ -634,6 +640,7 @@ function op_add_expense(PDO $pdo, string $me, array $d, int $v)
     $isSettlement = req_bool($d, 'is_settlement');
     $createdAt = req_int($d, 'created_at');
     $shares = read_shares($pdo, $groupId, req_array($d, 'shares'), 'wydatku');
+    $awaiting = opt_uuid($d, 'awaiting_id');
     $items = req_array($d, 'items');
 
     if ($amount <= 0) {
@@ -656,6 +663,18 @@ function op_add_expense(PDO $pdo, string $me, array $d, int $v)
     foreach (array_merge([$payer], array_keys($shares)) as $person) {
         if (!is_member($pdo, $groupId, (string) $person)) {
             throw new Rejected('Ktoś z wydatku nie należy do grupy');
+        }
+    }
+    if ($awaiting !== null) {
+        // A repayment someone recorded waits until the other side confirms it (only someone with an account can)
+        $awaiting = resolve_person($pdo, $groupId, $awaiting);
+        $sides = array_map('strval', array_merge([$payer], array_keys($shares)));
+        if (!$isSettlement || !in_array($awaiting, $sides, true)) {
+            throw new Rejected('Potwierdzić może tylko druga strona spłaty');
+        }
+        $account = one($pdo, 'SELECT account_id FROM fs_persons WHERE id = ?', [$awaiting]);
+        if ($awaiting === $me || $account === null || $account['account_id'] === null) {
+            $awaiting = null;
         }
     }
 
@@ -688,8 +707,8 @@ function op_add_expense(PDO $pdo, string $me, array $d, int $v)
 
     q($pdo,
         'INSERT INTO fs_expenses (id, group_id, payer_id, amount, description, category, day, is_settlement,
-            created_by, created_at, deleted, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)',
-        [$id, $groupId, $payer, $amount, $description, $category, $day, $isSettlement ? 1 : 0, $me, $createdAt, $v]);
+            awaiting_id, created_by, created_at, deleted, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)',
+        [$id, $groupId, $payer, $amount, $description, $category, $day, $isSettlement ? 1 : 0, $awaiting, $me, $createdAt, $v]);
     foreach ($shares as $person => $part) {
         q($pdo, 'INSERT INTO fs_expense_shares (expense_id, person_id, amount) VALUES (?, ?, ?)', [$id, (string) $person, $part]);
     }
@@ -717,6 +736,82 @@ function op_delete_expense(PDO $pdo, string $me, array $d, int $v)
     q($pdo, 'UPDATE fs_expenses SET deleted = 1, version = ? WHERE id = ?', [$v, $id]);
     q($pdo, 'DELETE FROM fs_expense_shares WHERE expense_id = ?', [$id]);
     q($pdo, 'DELETE FROM fs_expense_items WHERE expense_id = ?', [$id]);
+}
+
+/**
+ * A repayment waiting for me: [confirm] makes it count, otherwise it is rejected and disappears (balances stay as
+ * before it). The phone sends the activity entry with it, so the entry exists only when the change went through.
+ */
+function answer_settlement(PDO $pdo, string $me, array $d, int $v, bool $confirm)
+{
+    $id = req_uuid($d, 'id');
+    $row = one($pdo, 'SELECT group_id, is_settlement, awaiting_id, deleted FROM fs_expenses WHERE id = ?', [$id]);
+    if ($row === null || (int) $row['is_settlement'] !== 1) {
+        throw new Rejected('Nie ma takiej spłaty');
+    }
+    if ((int) $row['deleted'] === 1) {
+        if ($confirm) {
+            throw new Rejected('Ta spłata została już usunięta');
+        }
+        return; // rejected before (sent again) or cancelled by the one who recorded it
+    }
+    if ($row['awaiting_id'] === null) {
+        if ($confirm) {
+            return; // confirmed before (sent again)
+        }
+        throw new Rejected('Ta spłata jest już potwierdzona');
+    }
+    if (resolve_person($pdo, $row['group_id'], $row['awaiting_id']) !== $me) {
+        throw new Rejected('Tę spłatę potwierdza ktoś inny');
+    }
+    $payer = one($pdo, 'SELECT payer_id FROM fs_expenses WHERE id = ?', [$id])['payer_id'];
+    $involves = array_column(all($pdo, 'SELECT person_id FROM fs_expense_shares WHERE expense_id = ?', [$id]), 'person_id');
+    if ($confirm) {
+        q($pdo, 'UPDATE fs_expenses SET awaiting_id = NULL, version = ? WHERE id = ?', [$v, $id]);
+    } else {
+        q($pdo, 'UPDATE fs_expenses SET deleted = 1, version = ? WHERE id = ?', [$v, $id]);
+        q($pdo, 'DELETE FROM fs_expense_shares WHERE expense_id = ?', [$id]);
+    }
+    insert_activity($pdo, req_uuid($d, 'activity_id'), $row['group_id'], $me,
+        $confirm ? 'SETTLEMENT_CONFIRMED' : 'SETTLEMENT_REJECTED', req_string($d, 'description', 500),
+        array_values(array_unique(array_merge([$payer, $me], $involves))), req_int($d, 'created_at'), $v);
+}
+
+function op_confirm_settlement(PDO $pdo, string $me, array $d, int $v)
+{
+    answer_settlement($pdo, $me, $d, $v, true);
+}
+
+function op_reject_settlement(PDO $pdo, string $me, array $d, int $v)
+{
+    answer_settlement($pdo, $me, $d, $v, false);
+}
+
+/**
+ * My profile photo (a small JPEG, base64) or null to remove it. Its id comes from the phone, so the phone that set
+ * it does not download it back; the others see the new id in the pull and fetch the photo with action=photo.
+ */
+function op_set_photo(PDO $pdo, string $me, array $d, int $v)
+{
+    $photoId = opt_uuid($d, 'photo_id');
+    if ($photoId === null) {
+        q($pdo, 'DELETE FROM fs_photos WHERE person_id = ?', [$me]);
+        q($pdo, 'UPDATE fs_persons SET photo_id = NULL, version = ? WHERE id = ?', [$v, $me]);
+        return;
+    }
+    $data = base64_decode((string) ($d['data'] ?? ''), true);
+    if ($data === false || strlen($data) < 100 || strlen($data) > PHOTO_MAX_BYTES) {
+        throw new Rejected('Zdjęcie profilowe musi być plikiem JPG do ' . (PHOTO_MAX_BYTES / 1024) . ' KB');
+    }
+    $info = @getimagesizefromstring($data);
+    if ($info === false || $info[2] !== IMAGETYPE_JPEG || $info[0] > 1024 || $info[1] > 1024) {
+        throw new Rejected('Zdjęcie profilowe musi być plikiem JPG do 1024 px');
+    }
+    q($pdo,
+        'INSERT INTO fs_photos (person_id, photo_id, data, created_at) VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE photo_id = VALUES(photo_id), data = VALUES(data), created_at = VALUES(created_at)',
+        [$me, $photoId, $data, now_ms()]);
+    q($pdo, 'UPDATE fs_persons SET photo_id = ?, version = ? WHERE id = ?', [$photoId, $v, $me]);
 }
 
 function op_update_profile(PDO $pdo, string $me, array $d, int $v)
@@ -786,6 +881,9 @@ const OPS = [
     'remove_member' => 'op_remove_member',
     'add_expense' => 'op_add_expense',
     'delete_expense' => 'op_delete_expense',
+    'confirm_settlement' => 'op_confirm_settlement',
+    'reject_settlement' => 'op_reject_settlement',
+    'set_photo' => 'op_set_photo',
     'update_profile' => 'op_update_profile',
     'update_person' => 'op_update_person',
     'add_activity' => 'op_add_activity',
@@ -921,6 +1019,8 @@ function action_pull(PDO $pdo, array $auth, array $in): array
             'category' => $e['category'],
             'day' => (int) $e['day'],
             'is_settlement' => (int) $e['is_settlement'] === 1,
+            // a repayment that does not count until this person confirms it
+            'awaiting_id' => $e['awaiting_id'],
             'created_at' => (int) $e['created_at'],
             'shares' => $sharesByExpense[$e['id']] ?? [],
             'items' => $itemsByExpense[$e['id']] ?? [],
@@ -953,6 +1053,25 @@ function action_pull(PDO $pdo, array $auth, array $in): array
         'expenses' => $expenses,
         'activity' => $activity,
     ];
+}
+
+// ---------- profile photos ----------
+
+/** The profile photo of someone I share a group with (or mine), base64; 404 when there is none. */
+function action_photo(PDO $pdo, array $auth, array $in): array
+{
+    $personId = $in['person_id'] ?? null;
+    if (!is_string($personId) || !preg_match(UUID_PATTERN, $personId)) {
+        fail(400, 'Niepoprawny identyfikator osoby');
+    }
+    if (!is_visible($pdo, $personId, $auth['person_id'])) {
+        fail(404, 'Nie ma takiego zdjęcia');
+    }
+    $row = one($pdo, 'SELECT photo_id, data FROM fs_photos WHERE person_id = ?', [$personId]);
+    if ($row === null) {
+        fail(404, 'Nie ma takiego zdjęcia');
+    }
+    return ['photo_id' => $row['photo_id'], 'data' => base64_encode($row['data'])];
 }
 
 // ---------- joining a group with an invite code ----------
@@ -1234,6 +1353,9 @@ switch ($action) {
         break;
     case 'change_password':
         respond(200, ['ok' => true] + action_change_password($pdo, authenticate($pdo), $in));
+        break;
+    case 'photo':
+        respond(200, ['ok' => true] + action_photo($pdo, authenticate($pdo), $in));
         break;
     case 'delete_account':
         respond(200, ['ok' => true] + action_delete_account($pdo, authenticate($pdo), $in));

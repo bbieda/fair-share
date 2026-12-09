@@ -17,7 +17,6 @@ import java.time.format.DateTimeFormatter
 data class Digest(
     val from: LocalDate,
     val to: LocalDate,
-    val currency: String,
     /** My part of the spending (repayments left out), this week and the week before. */
     val total: Long,
     val previousTotal: Long,
@@ -39,7 +38,7 @@ data class Digest(
 
     fun toPrompt(): String = buildString {
         val day = DateTimeFormatter.ofPattern("d.MM.yyyy")
-        fun money(grosze: Long) = Money.format(grosze, currency = currency)
+        fun money(grosze: Long) = Money.format(grosze)
         appendLine("Okres: ${from.format(day)} – ${to.format(day)} (ostatnie 7 dni). Kwoty to mój udział w wydatkach, bez spłat między znajomymi.")
         appendLine("Razem: ${money(total)}; liczba wydatków: $expenseCount; w poprzednich 7 dniach: ${money(previousTotal)}.")
         if (categories.isNotEmpty()) {
@@ -86,7 +85,6 @@ class SpendingDigestBuilder(private val db: FairShareDatabase, private val setti
         return Digest(
             from = LocalDate.ofEpochDay(from),
             to = today,
-            currency = me.defaultCurrency,
             total = categories.sumOf { it.total },
             previousTotal = previous.sumOf { it.total },
             expenseCount = expenses.getMyExpenseCount(me.id, from, to),

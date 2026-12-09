@@ -49,7 +49,7 @@ def op(type_, data):
 
 
 s, r = call("ping", method="GET")
-check("ping", s == 200 and r.get("tables") == 13, r)
+check("ping", s == 200 and r.get("tables") == 14, r)
 check("ping does not reveal versions", "php" not in r, r)
 
 s, a = call("register", {"email": "Ala@Example.com", "password": "haslo1234", "name": "Ala"})
@@ -216,11 +216,48 @@ s, r = call("push", {"ops": [op("add_expense", {
     "items": []})]}, A)
 check("expense with a removed person rejected", r["results"][0]["ok"] is False, r)
 
+# A repayment Kasia has to confirm: it does not count until she does, and her "no" takes it away
+def repay(expense, awaiting):
+    return call("push", {"ops": [op("add_expense", {
+        "id": expense, "group_id": g, "payer_id": me_a, "amount": 1500, "description": "Spłata dla Kasi",
+        "category": None, "day": 20002, "is_settlement": True, "awaiting_id": awaiting, "created_at": 11,
+        "shares": [{"person_id": me_b, "amount": 1500}], "items": []})]}, A)
+
+
+def answer(type_, expense, token):
+    return call("push", {"ops": [op(type_, {"id": expense, "activity_id": uid(), "description": "x",
+                                            "created_at": 12})]}, token)
+
+
 s, pb_before = call("pull", {"since": 0}, B)
-s, r = call("push", {"ops": [op("add_expense", {
-    "id": uid(), "group_id": g, "payer_id": me_a, "amount": 1500, "description": "Spłata dla Kasi", "category": None,
-    "day": 20002, "is_settlement": True, "created_at": 11, "shares": [{"person_id": me_b, "amount": 1500}], "items": []})]}, A)
-check("A pays Kasia back", r["results"][0]["ok"] is True, r)
+pend = uid()
+s, r = repay(pend, me_b)
+check("A records a repayment for Kasia to confirm", r["results"][0]["ok"] is True, r)
+s, r = remove(me_b, A)
+check("an unconfirmed repayment does not settle the balance", r["results"][0]["ok"] is False, r)
+s, r = call("pull", {"since": 0}, B)
+check("Kasia sees it waiting for her", [x.get("awaiting_id") for x in r["expenses"] if x["id"] == pend] == [me_b], r["expenses"])
+s, r = answer("confirm_settlement", pend, A)
+check("only Kasia can confirm it", r["results"][0]["ok"] is False, r)
+s, r = answer("reject_settlement", pend, B)
+check("Kasia rejects it", r["results"][0]["ok"] is True, r)
+s, r = answer("reject_settlement", pend, B)
+check("rejecting again is harmless", r["results"][0]["ok"] is True, r)
+s, r = answer("confirm_settlement", pend, B)
+check("a rejected repayment cannot be confirmed", r["results"][0]["ok"] is False, r)
+s, r = call("pull", {"since": 0}, A)
+check("A sees it gone, and Kasia's answer", any(x["id"] == pend and x["deleted"] for x in r["expenses"])
+      and [x["type"] for x in r["activity"]].count("SETTLEMENT_REJECTED") == 1, r)
+pend2 = uid()
+s, r = repay(pend2, me_b)
+s, r = answer("confirm_settlement", pend2, B)
+check("Kasia confirms the next one", r["results"][0]["ok"] is True, r)
+s, r = answer("confirm_settlement", pend2, B)
+check("confirming again is harmless", r["results"][0]["ok"] is True, r)
+s, r = answer("reject_settlement", pend2, B)
+check("a confirmed repayment cannot be rejected", r["results"][0]["ok"] is False, r)
+s, r = call("pull", {"since": 0}, A)
+check("A sees it confirmed", [x.get("awaiting_id", "?") for x in r["expenses"] if x["id"] == pend2] == [None], r["expenses"])
 s, r = remove(me_b, A, "Kasia nie należy już do grupy")
 check("removing Kasia once settled", r["results"][0]["ok"] is True, r)
 s, r = call("pull", {"since": pb_before["cursor"]}, B)
@@ -254,6 +291,40 @@ s, r = call("pull", {"since": 0}, A)
 tomasz = [p_ for p_ in r["persons"] if p_["id"] == t]
 check("everyone gets the new name, payment details untouched", tomasz and tomasz[0]["name"] == "Tomasz", tomasz)
 
+# Someone without an account cannot confirm anything: their repayment counts right away
+tx = uid()
+s, r = call("push", {"ops": [op("add_expense", {
+    "id": tx, "group_id": g, "payer_id": t, "amount": 300, "description": "Spłata od Tomka", "category": None,
+    "day": 20002, "is_settlement": True, "awaiting_id": t, "created_at": 11,
+    "shares": [{"person_id": me_a, "amount": 300}], "items": []})]}, A)
+s, r = call("pull", {"since": 0}, A)
+check("repayment of a person without an account counts at once",
+      [x.get("awaiting_id", "?") for x in r["expenses"] if x["id"] == tx] == [None], r["expenses"])
+
+# Profile photos: on the server, visible to the people sharing a group
+JPEG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDIooor5E/SD//Z"
+photo1 = uid()
+s, r = call("push", {"ops": [op("set_photo", {"photo_id": photo1, "data": JPEG})]}, A)
+check("A sets a profile photo", r["results"][0]["ok"] is True, r)
+s, r = call("push", {"ops": [op("set_photo", {"photo_id": uid(), "data": "aGVsbG8gd29ybGQ=" * 20})]}, A)
+check("not a JPEG -> rejected", r["results"][0]["ok"] is False, r)
+s, r = call("push", {"ops": [op("set_photo", {"photo_id": uid(), "data": "A" * 500000})]}, A)
+check("too big -> rejected", r["results"][0]["ok"] is False, r)
+s, r = call("pull", {"since": 0}, B)
+check("Kasia sees A's photo id", [p_["photo_id"] for p_ in r["persons"] if p_["id"] == me_a] == [photo1], r["persons"])
+s, r = call("photo", {"person_id": me_a}, B)
+check("Kasia downloads A's photo", s == 200 and r["photo_id"] == photo1 and r["data"] == JPEG, (s, str(r)[:200]))
+s, r = call("photo", {"person_id": uid()}, B)
+check("a stranger's photo -> 404", s == 404, (s, r))
+s, r = call("photo", {"person_id": me_a})
+check("photo needs login", s == 401, (s, r))
+s, r = call("push", {"ops": [op("set_photo", {"photo_id": None})]}, A)
+s, r2 = call("photo", {"person_id": me_a}, B)
+s3, r3 = call("pull", {"since": 0}, B)
+check("A removes the photo", r["results"][0]["ok"] is True and s == 404
+      and [p_["photo_id"] for p_ in r3["persons"] if p_["id"] == me_a] == [None], (r, s, r3["persons"]))
+call("push", {"ops": [op("set_photo", {"photo_id": uid(), "data": JPEG})]}, B)
+
 # Changing the password: other phones are logged out, this one stays
 s, a2 = call("login", {"email": "ala@example.com", "password": "haslo1234"})
 s, r = call("change_password", {"password": "wrong-pass", "new_password": "nowehaslo1"}, A)
@@ -285,6 +356,8 @@ s, r = call("pull", {"since": before["cursor"]}, A)
 kasia = [p_ for p_ in r["persons"] if p_["id"] == me_b]
 check("the others see her without an account and without payment details",
       kasia and kasia[0]["has_account"] is False and kasia[0]["payment_details"] is None, kasia)
+s, r = call("photo", {"person_id": me_b}, A)
+check("and without her photo", s == 404 and kasia and kasia[0]["photo_id"] is None, (s, kasia))
 s, r = remove(me_b, A, "Kasia nie należy już do grupy")
 check("and can remove her (balance 0)", r["results"][0]["ok"] is True, r)
 

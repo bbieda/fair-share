@@ -55,8 +55,9 @@ ma `chmod 600` i nie czyta go nikt inny. HTTPS dla `*.alwaysdata.net` jest wbudo
    ssh ad-fs "cat > ~/www/fairshare/api.php" < server/api/api.php
    ```
    `api.php` szuka `fairshare-config.php` dwa katalogi wyżej, czyli w `~`. Jeśli aktualizacja ma nową migrację
-   w `server/migrations/` (np. `002_item_categories.sql`), uruchom ją **przed** wgraniem `api.php`:
-   `ssh ad-fs mysql < server/migrations/002_item_categories.sql`.
+   w `server/migrations/` (np. `003_settlements_photos.sql`), uruchom ją **przed** wgraniem `api.php`:
+   `ssh ad-fs mysql < server/migrations/003_settlements_photos.sql`. Nowa aplikacja dopiero potem: stara wersja
+   serwera odrzuciłaby nowe operacje (np. zdjęcie profilowe).
 6. **Test:** `curl "https://fairshareapp.alwaysdata.net/fairshare/api.php?action=ping"` zwraca
    `{"ok":true,"service":"fairshare","tables":13}`. Błędy PHP są w `~/admin/logs/php/php.log`.
 
@@ -136,6 +137,19 @@ tabele się nie uda, a usunięcie tabel kasuje dane wszystkich użytkowników.
    (Ania jest winna Bartkowi, a Bartek Celinie: Ania oddaje od razu Celinie). Plan widać w grupie („Kto komu
    oddaje”), a *Rozlicz się* i *Pulpit* pokazują tylko moje przelewy z tego planu. Remisy rozstrzyga `uid`, więc
    każdy telefon liczy ten sam plan.
+8. **Spłatę potwierdza druga strona.** Spłata zapisana w *Rozlicz się* z osobą, która ma konto, czeka na nią
+   (`fs_expenses.awaiting_id`) i do tego czasu nie zmienia żadnego salda. Druga osoba widzi ją na *Pulpicie* i w
+   *Rozlicz się* (*Spłaty do potwierdzenia*): *Potwierdź* sprawia, że spłata się liczy, *Odrzuć* ją usuwa i salda
+   zostają jak przed nią. Zapisujący może ją do tego czasu anulować. Ze spłatą od osoby bez konta nie ma kto się
+   zgodzić, więc liczy się od razu. Kwoty czekającej na potwierdzenie nie da się zapisać drugi raz.
+9. **Zdjęcie profilowe** (*Profil → Zmień zdjęcie*) idzie na serwer (512 px JPEG w `fs_photos`, do 300 KB) i widzą
+   je osoby z moich grup: przy osobach w grupie, w podziale wydatku, na *Pulpicie* i w *Rozlicz się*. Telefon
+   pobiera zdjęcie tylko wtedy, gdy zmieni się jego id (`fs_persons.photo_id`), i trzyma je w plikach aplikacji
+   (`avatars/`).
+10. **Aktywność** zostaje na telefonie, dopóki jej nie usuniesz: przesunięcie wpisu w lewo albo ikona kosza (wszystkie
+    widoczne wpisy). Usuwa się tylko z tego telefonu; inni w grupach dalej mają swoje wpisy, a wydatki i salda się
+    nie zmieniają. Zaraz po usunięciu jest *Cofnij*, a później *Przywróć* nad listą (wraca wszystko, co usunięte;
+    wpisy są tylko ukryte, `activity_logs.hidden`).
 
 ### Test na jednym komputerze
 
@@ -163,7 +177,11 @@ na emulatorze drugie, i dalej jak w krokach wyżej. Bez telefonu: drugi emulator
 - **Bez nadpisywania:** pobrane dane są zapisywane tylko przy pustej kolejce. Inaczej starsza wersja z serwera
   mogłaby przykryć lokalną zmianę, która jeszcze nie wyszła.
 - **Konflikty:** wydatki się tylko dodaje i usuwa, więc konfliktów jest mało. Przy nazwie grupy i profilu wygrywa
-  ostatni zapis.
+  ostatni zapis. Spłatę czekającą na potwierdzenie zmienia tylko osoba z `awaiting_id` (`confirm_settlement`,
+  `reject_settlement`); odrzucona staje się nagrobkiem jak usunięty wydatek.
+- **Zdjęcia:** `set_photo` w kolejce niesie zdjęcie (base64) z id nadanym przez telefon, więc telefon, który je
+  ustawił, nie pobiera go z powrotem. Inni dostają w `pull` nowe `photo_id` i ściągają zdjęcie przez
+  `action=photo` po zapisaniu pobranych danych (do 20 na synchronizację; brakujące przy następnej).
 - **Przejęcie osoby z imienia:** `join` z `claim_person_id` przepina w tej grupie płacącego i udziały (także
   w pozycjach paragonu) na konto i zapisuje to w `fs_claims`. Dzięki temu wydatek z tamtą osobą, zapisany offline
   przez kogoś innego, nadal przejdzie.
@@ -172,7 +190,7 @@ na emulatorze drugie, i dalej jak w krokach wyżej. Bez telefonu: drugi emulator
 
 `server/test/scenario.py` przechodzi przez scenariusz dwóch osób na pustej bazie: rejestracja, grupa, przejęcie
 osoby z imienia, wydatek zapisany offline, odrzucone zmiany, usuwanie wydatków, usuwanie osób z grupy i wyjście
-z niej oraz drugi telefon tego samego konta. Puść go po
+z niej, spłaty potwierdzane i odrzucane przez drugą stronę, zdjęcia profilowe oraz drugi telefon tego samego konta. Puść go po
 każdej zmianie `api.php` albo `schema.sql`. Przechodzi na PHP 7.4 z MySQL 8.0 i z MariaDB 10.6 (Docker), na AGH
 (PHP 8.2, MariaDB 10.11) i na alwaysdata (PHP 8.5, MariaDB 11.8). Z katalogu
 repozytorium, w Git Bash, z włączonym Dockerem:
@@ -205,7 +223,7 @@ Scenariusz zakłada pustą bazę. Przed kolejnym uruchomieniem wczytaj schemat o
   trzyma tylko ich SHA-256. Token nieużywany 180 dni wygasa, a wylogowanie usuwa go od razu.
 - **Konto w Profilu:** *Zmień hasło* (`change_password`) i *Usuń konto* (`delete_account`) wymagają obecnego hasła
   (błędne próby liczone jak przy logowaniu). Zmiana hasła wylogowuje pozostałe telefony. Usunięcie kasuje e-mail,
-  hasło, tokeny i dane do spłat; osoba zostaje w grupach znajomych jako osoba bez konta, żeby ich salda się
+  hasło, tokeny, dane do spłat i zdjęcie profilowe; osoba zostaje w grupach znajomych jako osoba bez konta, żeby ich salda się
   zgadzały (mogą ją potem usunąć z grupy przy saldzie 0).
 - **Limity** (`fs_rate_events`): 10 błędnych haseł na konto i 30 na adres IP w 15 minut, 5 nowych kont na IP na
   godzinę, Gemini 60 zapytań na konto i 300 na serwer dziennie.
@@ -225,7 +243,6 @@ Scenariusz zakłada pustą bazę. Przed kolejnym uruchomieniem wczytaj schemat o
   phpMyAdmin (`password_hash()` w PHP).
 - Nie ma pushy z serwera: przy zamkniętej aplikacji powiadomienie o wydatku drugiej osoby przychodzi przy
   najbliższej synchronizacji w tle (co ok. 15 minut, Android może to opóźnić, gdy telefon śpi).
-- Zdjęcie profilowe zostaje na telefonie, inni go nie widzą.
 - Osobę da się usunąć z grupy (albo samemu wyjść) tylko przy saldzie 0 w tej grupie. Całej grupy nie da się
   usunąć, można ją zarchiwizować.
 - Ważność bazy na serwerze AGH jest powiązana z ważnością konta jej właściciela. Limit to 256 MB, czyli bardzo dużo
