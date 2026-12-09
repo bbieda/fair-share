@@ -38,6 +38,7 @@ import androidx.navigation.compose.rememberNavController
 import com.fairshare.FairShareApplication
 import com.fairshare.scanner.ScannedReceipt
 import com.fairshare.ui.components.AddExpenseFab
+import com.fairshare.ui.components.LocalPersonPhotos
 import com.fairshare.ui.components.LocalProfilePhoto
 import com.fairshare.ui.rememberProfilePhoto
 import com.fairshare.ui.screens.AktywnoscScreen
@@ -71,7 +72,10 @@ enum class Destination(
 /** Screens opened from the tabs; they sit on top of the tab's back stack. */
 private object Routes {
     const val GROUP = "grupa/{$GROUP_ID_ARG}"
-    /** groupId is optional: -1 means "all groups". Used by the "Statystyki" button inside a group. */
+    /**
+     * The Statystyki tab. groupId is optional (-1 = all groups): the "Statystyki" button inside a group opens the
+     * tab filtered to that group, and the group stays open in the Grupy tab.
+     */
     const val STATS = "statystyki?$GROUP_ID_ARG={$GROUP_ID_ARG}"
     /** groupId is optional: -1 means "pick the group in the form". */
     const val ADD_EXPENSE = "dodaj_wydatek?$GROUP_ID_ARG={$GROUP_ID_ARG}"
@@ -101,22 +105,30 @@ fun FairShareApp() {
     val me by app.repository.me.collectAsStateWithLifecycle(initialValue = null)
     val profilePhoto by rememberProfilePhoto(me?.photoUri)
     val unreadActivity by app.repository.unreadActivityCount.collectAsStateWithLifecycle(initialValue = 0)
+    // the others' profile photos (downloaded by the sync), for the avatars in lists
+    val personPhotos by app.repository.photos.collectAsStateWithLifecycle(initialValue = emptyMap())
     val fullScreen = route == Routes.ADD_EXPENSE || route == Routes.PROFILE || route == Routes.SCAN ||
         route == Routes.SPLIT_ITEMS
     val showFab = route == Routes.GROUP || Destination.entries.any { it.route == route && it.showFab }
 
     val openTab: (Destination) -> Unit = { destination ->
-        navController.navigate(destination.route) {
-            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
+        // The tab that is already open goes back to its first screen (from a group to the list of groups);
+        // another tab opens where it was left.
+        val tabRoute = if (destination == Destination.Statystyki) Routes.STATS else destination.route
+        val backToTabStart = destination == current && navController.popBackStack(tabRoute, inclusive = false)
+        if (!backToTabStart) {
+            navController.navigate(destination.route) {
+                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
         }
     }
     val openProfile: () -> Unit = { navController.navigate(Routes.PROFILE) }
     val openSettle: () -> Unit = { navController.navigate(Routes.SETTLE) }
     val back: () -> Unit = { navController.popBackStack() }
 
-    CompositionLocalProvider(LocalProfilePhoto provides profilePhoto) {
+    CompositionLocalProvider(LocalProfilePhoto provides profilePhoto, LocalPersonPhotos provides personPhotos) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
@@ -177,9 +189,13 @@ fun FairShareApp() {
                     GrupaScreen(
                         onBack = back,
                         onSettle = openSettle,
-                        // opens the statistics already filtered to this group; "back" returns to the group
+                        // Switches to the Statystyki tab, filtered to this group. The group stays open in the Grupy
+                        // tab (its stack is saved like when tapping another tab), so tapping Grupy goes back to it.
                         onOpenStats = { groupId ->
-                            navController.navigate("statystyki?$GROUP_ID_ARG=$groupId") { launchSingleTop = true }
+                            navController.navigate("statystyki?$GROUP_ID_ARG=$groupId") {
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true
+                            }
                         },
                     )
                 }

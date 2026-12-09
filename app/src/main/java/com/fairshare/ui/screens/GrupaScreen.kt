@@ -74,6 +74,7 @@ import com.fairshare.data.db.ExpenseListRow
 import com.fairshare.data.db.MemberBalance
 import com.fairshare.data.db.UserEntity
 import com.fairshare.data.model.Money
+import com.fairshare.ui.components.PersonAvatar
 import com.fairshare.ui.components.AppFilterChip
 import com.fairshare.ui.components.BackHeader
 import com.fairshare.ui.components.BalanceAmount
@@ -678,7 +679,7 @@ private fun MemberRow(member: MemberBalance, onClick: () -> Unit = {}) {
             .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LetterAvatar(initialOf(member.name), avatarColorsFor(member.userId), size = 36.dp)
+        PersonAvatar(member.name, member.userId, size = 36.dp)
         Spacer(Modifier.width(16.dp))
         Text(
             if (member.isMe && !member.name.equals("Ty", ignoreCase = true)) "${member.name} (ty)" else member.name,
@@ -701,7 +702,10 @@ private fun MemberRow(member: MemberBalance, onClick: () -> Unit = {}) {
 private fun ExpenseRow(expense: ExpenseListRow, onClick: () -> Unit) {
     val date = LocalDate.ofEpochDay(expense.date)
     val colors = categoryAvatarColors(expense.category)
+    val waiting = expense.isSettlement && expense.awaitingUserId != null
     val subtitle = when {
+        waiting -> "Spłata · ${Money.format(expense.amount)} · " +
+            if (expense.awaitingIsMe) "czeka na Twoje potwierdzenie" else "czeka na: ${expense.awaitingName.orEmpty()}"
         expense.isSettlement -> "Spłata · ${Money.format(expense.amount)}"
         expense.payerIsMe -> "Płaciłeś · ${Money.format(expense.amount)}"
         else -> "Płacił(a) ${expense.payerName} · ${Money.format(expense.amount)}"
@@ -732,6 +736,12 @@ private fun ExpenseRow(expense: ExpenseListRow, onClick: () -> Unit) {
             Text(subtitle, fontSize = 13.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }
         when {
+            // not counted until the other side confirms it
+            waiting -> Text(
+                "niepotwierdzona",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             // A repayment: I paid someone back (I was the payer) or someone paid me back
             expense.isSettlement && expense.payerIsMe -> BalanceAmount("spłaciłeś", Money.format(expense.amount), positive = true)
             expense.isSettlement && expense.myShare > 0 -> BalanceAmount("spłacono ci", Money.format(expense.amount), positive = false)
@@ -776,6 +786,18 @@ private fun ExpenseDetailsDialog(
                 DetailLine("Kwota", Money.format(expense.amount))
                 DetailLine("Data", dayLabel(LocalDate.ofEpochDay(expense.date)))
                 DetailLine("Płacił(a)", if (expense.payerIsMe) "Ty" else expense.payerName)
+                if (expense.isSettlement && expense.awaitingUserId != null) {
+                    DetailLine("Status", if (expense.awaitingIsMe) "czeka na Ciebie" else "czeka na: ${expense.awaitingName.orEmpty()}")
+                    Text(
+                        if (expense.awaitingIsMe) {
+                            "Potwierdź albo odrzuć ją na Pulpicie lub w „Rozlicz się”. Do tego czasu nie zmienia sald."
+                        } else {
+                            "Nie zmienia sald, dopóki druga osoba jej nie potwierdzi."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (!expense.isSettlement) {
                     DetailLine("Kategoria", categoryLabel(expense.category))
                     DetailLine("Uczestnicy", plural(expense.participantCount, "osoba", "osoby", "osób"))

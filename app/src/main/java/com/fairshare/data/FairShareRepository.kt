@@ -1,5 +1,6 @@
 package com.fairshare.data
 
+import android.util.Base64
 import androidx.room.withTransaction
 import com.fairshare.data.db.ActivityItem
 import com.fairshare.data.db.ActivityLogEntity
@@ -18,6 +19,7 @@ import com.fairshare.data.db.GroupMemberBalance
 import com.fairshare.data.db.GroupMemberEntity
 import com.fairshare.data.db.GroupSummary
 import com.fairshare.data.db.MemberBalance
+import com.fairshare.data.db.PendingSettlementRow
 import com.fairshare.data.db.PersonBalance
 import com.fairshare.data.db.SettlementLine
 import com.fairshare.data.db.UserEntity
@@ -31,14 +33,19 @@ import com.fairshare.data.sync.Ops
 import com.fairshare.data.sync.enqueue
 import com.fairshare.data.sync.json
 import com.fairshare.data.sync.jsonArray
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.LocalDate
 import java.time.YearMonth
+import java.util.UUID
 import kotlin.math.abs
 
 /**
@@ -56,6 +63,18 @@ data class ExpenseItemInput(
 /** Who pays whom in one group after simplifying its debts; the same plan on every phone of the group. */
 fun List<MemberBalance>.simplifiedTransfers(): List<Transfer> =
     DebtSimplifier.transfers(map { NetBalance(it.userId, it.uid, it.balance) })
+
+/** A repayment waiting for confirmation, as the phone owner sees it. */
+data class PendingSettlement(
+    val row: PendingSettlementRow,
+    /** I have to confirm or reject it (the other side recorded it). */
+    val awaitsMe: Boolean,
+    /** I am the one who paid (otherwise I am the one who received the money). */
+    val iPaid: Boolean,
+) {
+    /** The other side: the one who paid when I received it, and the other way round. */
+    val otherName: String get() = if (iPaid) row.receiverName else row.payerName
+}
 
 /** Everything the details dialog shows about one expense beyond its list row. */
 data class ExpenseDetails(
@@ -99,7 +118,7 @@ class FairShareRepository(
     }
 
     suspend fun updateCurrency(currency: String) {
-        updateProfile("Zmieniono domyślną walutę na $currency") { it.copy(defaultCurrency = currency) }
+        updateProfile("Zmieniono walutę na $currency") { it.copy(defaultCurrency = currency) }
     }
 
     private suspend fun updateProfile(logText: String, change: (UserEntity) -> UserEntity) {
@@ -115,12 +134,25 @@ class FairShareRepository(
     }
 
     /** The profile photo stays on this phone (it is not sent to the server). */
+    /**
+     * Sets or removes my profile photo ([photoUri]: the saved file, from [com.fairshare.ui.ProfilePhotos]). It goes
+     * to the server too, so the people in my groups see it; the photo id stops this phone downloading it back.
+     */
     suspend fun updatePhotoUri(photoUri: String?) {
+        val photoId = photoUri?.let { UUID.randomUUID().toString() }
+        val data = photoUri?.let { stored ->
+            withContext(Dispatchers.IO) { Base64.encodeToString(File(stored.substringBefore('?')).readBytes(), Base64.NO_WRAP) }
+        }
         write {
-            users.update(requireMe().copy(photoUri = photoUri))
+            val stored = photoUri?.let { "${it.substringBefore('?')}?v=$photoId" }
+            users.update(requireMe().copy(photoUri = stored, remotePhotoId = photoId))
+            db.enqueue(Ops.SET_PHOTO, json("photo_id" to photoId, "data" to data))
             logActivity("PROFILE_UPDATE", if (photoUri == null) "Usunięto zdjęcie profilowe" else "Zaktualizowano zdjęcie profilowe")
         }
     }
+
+    /** Profile photos on this phone by person, for the avatars. */
+    val photos: Flow<Map<Long, String>> = users.observePhotos().map { list -> list.associate { it.userId to it.photoUri } }
 
     /**
      * Payment details (account number, BLIK...) of a friend I have to pay back. Only for people without an
@@ -335,6 +367,8 @@ class FairShareRepository(
         shares: Map<Long, Long>,
         isSettlement: Boolean = false,
         items: List<ExpenseItemInput> = emptyList(),
+        /** A repayment that counts only after this person confirms it ([settleUp]). */
+        awaitingUserId: Long? = null,
     ): Long {
         require(amount > 0) { "Kwota musi być większa od zera" }
         require(shares.isNotEmpty()) { "Wybierz przynajmniej jedną osobę do podziału" }
@@ -366,6 +400,7 @@ class FairShareRepository(
                 category = cleanCategory,
                 date = date.toEpochDay(),
                 isSettlement = isSettlement,
+                awaitingUserId = awaitingUserId,
             )
             val expenseId = expenses.insertExpense(expense)
             expenses.insertShares(
@@ -400,6 +435,7 @@ class FairShareRepository(
                     "category" to cleanCategory,
                     "day" to expense.date,
                     "is_settlement" to isSettlement,
+                    "awaiting_id" to awaitingUserId?.let { uidOf.getValue(it) },
                     "created_at" to expense.createdAt,
                     "shares" to sharesJson(shares),
                     "items" to jsonArray(items.indices) { position ->
@@ -417,7 +453,8 @@ class FairShareRepository(
             val action = if (isSettlement) "SETTLEMENT" else "ADD_EXPENSE"
             val payerName = users.getById(payerId)?.name ?: "Ktoś"
             val text = if (isSettlement) {
-                "$cleanDesc · ${Money.formatPln(amount)}"
+                val waiting = awaitingUserId?.let { users.getById(it)?.name }?.let { " · czeka na potwierdzenie: $it" }.orEmpty()
+                "$cleanDesc · ${Money.formatPln(amount)}$waiting"
             } else {
                 "Dodano wydatek „$cleanDesc” · $payerName zapłacił(a) ${Money.formatPln(amount)}"
             }
@@ -428,24 +465,34 @@ class FairShareRepository(
 
     /**
      * Records a repayment between me and [otherUserId] inside one group, following the group's simplified plan
-     * ([simplifiedTransfers]): only a transfer that plan has between us, up to its amount.
-     * The balances are read again from the database, so a stale screen cannot record a wrong amount.
-     * [amountGrosze] may be the full amount or a part of it.
+     * ([simplifiedTransfers]): only a transfer that plan has between us, up to its amount minus what already
+     * waits for confirmation. The balances are read again from the database, so a stale screen cannot record a
+     * wrong amount. [amountGrosze] may be the full amount or a part of it.
+     *
+     * When the other person has an account, the repayment waits until they confirm it and does not change any
+     * balance before that ([confirmSettlement], [rejectSettlement]). Someone without an account cannot confirm
+     * anything, so then it counts at once. Returns true when it waits for confirmation.
      */
-    suspend fun settleUp(groupId: Long, otherUserId: Long, amountGrosze: Long) {
+    suspend fun settleUp(groupId: Long, otherUserId: Long, amountGrosze: Long): Boolean {
         require(amountGrosze > 0) { "Kwota rozliczenia musi być większa od zera" }
-        write {
+        return write {
             val myId = requireMeId()
             val transfer = groups.getMemberBalances(groupId).simplifiedTransfers().firstOrNull {
                 (it.fromUserId == myId && it.toUserId == otherUserId) || (it.fromUserId == otherUserId && it.toUserId == myId)
             }
             requireNotNull(transfer) { "Z tą osobą nie ma już nic do rozliczenia" }
-            require(transfer.amount >= amountGrosze) { "Kwota jest większa niż saldo w tej grupie" }
             val iOweThem = transfer.fromUserId == myId
             val payerId = if (iOweThem) myId else otherUserId
             val shareUserId = if (iOweThem) otherUserId else myId
-            val otherName = users.getById(otherUserId)?.name ?: "osobę"
+            val pending = expenses.getPendingSettlementSum(groupId, payerId, shareUserId)
+            require(pending < transfer.amount) { "Cała kwota czeka już na potwierdzenie" }
+            require(transfer.amount - pending >= amountGrosze) {
+                "Kwota jest większa niż saldo w tej grupie (${Money.formatPln(pending)} czeka już na potwierdzenie)"
+            }
+            val other = users.getById(otherUserId)
+            val otherName = other?.name ?: "osobę"
             val description = if (iOweThem) "Spłata dla $otherName" else "Spłata od $otherName"
+            val awaiting = otherUserId.takeIf { other?.hasAccount == true }
             addExpense(
                 groupId = groupId,
                 payerId = payerId,
@@ -455,7 +502,55 @@ class FairShareRepository(
                 date = LocalDate.now(),
                 shares = mapOf(shareUserId to amountGrosze),
                 isSettlement = true,
+                awaitingUserId = awaiting,
             )
+            awaiting != null
+        }
+    }
+
+    /** Repayments waiting for confirmation in my groups: mine to answer and the ones I wait for. */
+    val pendingSettlements: Flow<List<PendingSettlement>> =
+        combine(expenses.observePendingSettlements(), meId) { rows, myId ->
+            rows.filter { it.payerId == myId || it.receiverId == myId }
+                .map { PendingSettlement(it, awaitsMe = it.awaitingUserId == myId, iPaid = it.payerId == myId) }
+        }
+
+    /** "Potwierdź": the other side's repayment counts from now on. */
+    suspend fun confirmSettlement(expenseId: Long) = answerSettlement(expenseId, confirm = true)
+
+    /** "Odrzuć": the money did not arrive; the repayment disappears and the balances stay as they were. */
+    suspend fun rejectSettlement(expenseId: Long) = answerSettlement(expenseId, confirm = false)
+
+    private suspend fun answerSettlement(expenseId: Long, confirm: Boolean) {
+        write {
+            val myId = requireMeId()
+            val expense = expenses.getExpense(expenseId) ?: return@write
+            if (!expense.isSettlement || expense.awaitingUserId != myId) return@write
+            val receiverId = expenses.getShareUserIds(expenseId).firstOrNull() ?: return@write
+            val otherName = users.getById(if (expense.payerId == myId) receiverId else expense.payerId)?.name ?: "Ktoś"
+            val description = if (confirm) {
+                "Potwierdzono spłatę od $otherName · ${Money.formatPln(expense.amount)}"
+            } else {
+                "Odrzucono spłatę od $otherName · ${Money.formatPln(expense.amount)}"
+            }
+            // Not through logActivity: the server writes this entry (same uid) only when the answer goes through
+            val entry = ActivityLogEntity(
+                groupId = expense.groupId,
+                actionType = if (confirm) "SETTLEMENT_CONFIRMED" else "SETTLEMENT_REJECTED",
+                description = description,
+                seen = true,
+            )
+            activityLogs.insert(entry)
+            db.enqueue(
+                if (confirm) Ops.CONFIRM_SETTLEMENT else Ops.REJECT_SETTLEMENT,
+                json(
+                    "id" to expense.uid,
+                    "activity_id" to entry.uid,
+                    "description" to description,
+                    "created_at" to entry.timestamp,
+                ),
+            )
+            if (confirm) expenses.markConfirmed(expenseId) else expenses.deleteExpense(expenseId)
         }
     }
 
@@ -503,7 +598,18 @@ class FairShareRepository(
      * What I pay and get back, per group and person, after simplifying each group's debts: in a group of three or
      * more I may pay someone I never shared an expense with, but there are fewer transfers.
      */
-    val settlementLines: Flow<List<SettlementLine>> = allMemberBalances.map(::settlementLinesOf)
+    /** Lines with what already waits for confirmation on each of them ([SettlementLine.pending]). */
+    val settlementLines: Flow<List<SettlementLine>> =
+        combine(allMemberBalances, pendingSettlements) { rows, pending ->
+            settlementLinesOf(rows).map { line ->
+                // balance < 0: I pay them, so my repayments to them wait; > 0: theirs to me
+                val waiting = pending.filter { p ->
+                    p.row.groupId == line.groupId &&
+                        if (line.balance < 0) p.iPaid && p.row.receiverId == line.userId else !p.iPaid && p.row.payerId == line.userId
+                }
+                line.copy(pending = waiting.sumOf { it.row.amount })
+            }
+        }
 
     /** Everyone sharing a group with me and what we owe each other in total, following the same plan. */
     val personBalances: Flow<List<PersonBalance>> = allMemberBalances.map { rows ->
@@ -556,6 +662,22 @@ class FairShareRepository(
         expenses.observeAllSpendingByDay(fromDay, toDay, groupId)
 
     suspend fun markActivitySeen(id: Long) = activityLogs.markSeen(id)
+
+    /**
+     * Deletes entries from the activity list on this phone only: the others keep theirs. The rows stay hidden,
+     * so a full sync does not bring them back.
+     */
+    suspend fun hideActivity(ids: List<Long>) {
+        if (ids.isNotEmpty()) activityLogs.hide(ids)
+    }
+
+    /** Puts deleted entries back on the list: [ids], or every deleted entry when null. */
+    suspend fun restoreActivity(ids: List<Long>? = null) {
+        if (ids == null) activityLogs.unhideAll() else if (ids.isNotEmpty()) activityLogs.unhide(ids)
+    }
+
+    /** How many entries were deleted from the list (they can be restored). */
+    val hiddenActivityCount: Flow<Int> = activityLogs.observeHiddenCount()
 
     suspend fun markAllActivitySeen() = activityLogs.markAllSeen()
 

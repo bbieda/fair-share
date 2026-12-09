@@ -35,9 +35,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.fairshare.data.PendingSettlement
 import com.fairshare.data.db.CategoryTotal
 import com.fairshare.data.db.PersonBalance
 import com.fairshare.data.model.Money
+import com.fairshare.ui.components.PersonAvatar
 import com.fairshare.ui.components.AppFilterChip
 import com.fairshare.ui.components.BalanceAmount
 import com.fairshare.ui.components.ColorDot
@@ -67,7 +69,7 @@ fun PulpitScreen(
     viewModel: DashboardViewModel = viewModel(factory = AppViewModelProvider.Factory),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    PulpitContent(state, onOpenProfile, onSettle, onOpenStats)
+    PulpitContent(state, onOpenProfile, onSettle, onOpenStats, onConfirm = viewModel::confirm, onReject = viewModel::reject)
 }
 
 @Composable
@@ -76,6 +78,8 @@ private fun PulpitContent(
     onOpenProfile: () -> Unit = {},
     onSettle: () -> Unit = {},
     onOpenStats: () -> Unit = {},
+    onConfirm: (PendingSettlement) -> Unit = {},
+    onReject: (PendingSettlement) -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -85,6 +89,15 @@ private fun PulpitContent(
     ) {
         ScreenHeader("Pulpit", onProfileClick = onOpenProfile)
         Spacer(Modifier.height(12.dp))
+        // repayments the others recorded: they count only after I confirm them
+        if (state.toConfirm.isNotEmpty()) {
+            PendingSettlementsCard(
+                items = state.toConfirm,
+                onConfirm = onConfirm,
+                onReject = onReject,
+                modifier = Modifier.padding(bottom = 12.dp),
+            )
+        }
         BalanceCard(state)
         Spacer(Modifier.height(12.dp))
         MonthSummaryCard(state, onOpenStats)
@@ -246,7 +259,7 @@ private fun PersonRow(person: PersonBalance) {
             .height(60.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LetterAvatar(initialOf(person.name), avatarColorsFor(person.userId))
+        PersonAvatar(person.name, person.userId)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(person.name, style = MaterialTheme.typography.bodyLarge)

@@ -30,11 +30,20 @@ data class UserEntity(
     val uid: String = UUID.randomUUID().toString(),
     val name: String,
     val isMe: Boolean = false,
+    /**
+     * The profile photo on this phone: a file path with "?v=<photo id>". For me the photo I chose; for the others
+     * the one downloaded from the server ([remotePhotoId]).
+     */
     val photoUri: String? = null,
     val paymentDetails: String? = null,
     val defaultCurrency: String = "PLN",
     val hasAccount: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
+    /**
+     * Id of this person's profile photo on the server, null = none. When [photoUri] does not end with it, the
+     * photo is downloaded at the next sync.
+     */
+    val remotePhotoId: String? = null,
 )
 
 /** A group of friends sharing costs (a trip, a flat, ...). */
@@ -109,6 +118,11 @@ data class ExpenseEntity(
     /** True for a recorded repayment. Settlements change balances and stay out of spending stats. */
     val isSettlement: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
+    /**
+     * A repayment that waits until this person (the other side) confirms it: until then it does not count in any
+     * balance. null = counts (confirmed, recorded with someone without an account, or not a repayment).
+     */
+    val awaitingUserId: Long? = null,
 )
 
 /** How much of an expense one participant owes. Shares of one expense always sum to its amount. */
@@ -211,6 +225,8 @@ data class ActivityLogEntity(
     val timestamp: Long = System.currentTimeMillis(),
     /** True when the phone owner paid or has a share in it (used by the "Dotyczy mnie" filter). */
     @ColumnInfo(defaultValue = "1") val involvesMe: Boolean = true,
+    /** Deleted from the list by the user. Kept as a row, so a full sync does not bring it back. */
+    @ColumnInfo(defaultValue = "0") val hidden: Boolean = false,
 )
 
 /**

@@ -1,8 +1,10 @@
 package com.fairshare.data.sync
 
 import android.content.Context
+import android.util.Base64
 import androidx.room.withTransaction
 import com.fairshare.data.AppSettings
+import com.fairshare.data.BudgetWatcher
 import com.fairshare.data.db.ActivityLogEntity
 import com.fairshare.data.db.ExpenseEntity
 import com.fairshare.data.db.ExpenseItemEntity
@@ -28,7 +30,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.util.UUID
 
 /** What the person joining a group sees before confirming: the group and the people added by name in it. */
 data class JoinPreview(
@@ -62,6 +66,7 @@ class SyncManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requests = Channel<Unit>(Channel.CONFLATED)
     private val pendingOps = db.pendingOpDao()
+    private val budget = BudgetWatcher(context, db, settings)
 
     private val _status = MutableStateFlow(Status(lastSyncAt = session.lastSyncAt))
     val status: StateFlow<Status> = _status.asStateFlow()
@@ -83,8 +88,19 @@ class SyncManager(
         requests.trySend(Unit)
     }
 
-    /** Syncs now. Returns false when offline or the server refused; [status] says why. */
-    suspend fun syncNow(): Boolean = mutex.withLock { syncLocked() }
+    /**
+     * Syncs now. Returns false when offline or the server refused; [status] says why. Then checks the monthly
+     * budget: a sync follows every change on this phone and brings the others' expenses, also offline.
+     */
+    suspend fun syncNow(): Boolean {
+        val synced = mutex.withLock { syncLocked() }
+        try {
+            budget.check()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+        return synced
+    }
 
     // ---------- account ----------
 
@@ -176,6 +192,7 @@ class SyncManager(
         if (session.account.value == null || !api.isConfigured) return false
         _status.value = _status.value.copy(state = State.SYNCING, message = null)
         return try {
+            uploadOldPhotoOnce()
             // A change made while downloading puts something in the queue again: then push and pull once more
             repeat(MAX_ROUNDS) {
                 push()
@@ -190,6 +207,7 @@ class SyncManager(
                     session.lastSyncAt = System.currentTimeMillis()
                     _status.value = Status(State.IDLE, session.lastSyncAt)
                     notifyAbout(outcome)
+                    downloadPhotos()
                     return true
                 }
             }
@@ -303,7 +321,12 @@ class SyncManager(
             val shares = readShares(e.getJSONArray("shares")) { userId(it) }
             val items = e.getJSONArray("items")
             val itemShares = (0 until items.length()).map { readShares(items.getJSONObject(it).getJSONArray("shares")) { uid -> userId(uid) } }
-            if (groupId == null || payerId == null || shares == null || itemShares.any { it == null }) {
+            // a repayment that waits for this person's confirmation
+            val awaitingUid = e.stringOrNull("awaiting_id")
+            val awaitingId = awaitingUid?.let { userId(it) }
+            if (groupId == null || payerId == null || shares == null || itemShares.any { it == null } ||
+                (awaitingUid != null && awaitingId == null)
+            ) {
                 // refers to someone this phone does not know: take everything again next time
                 session.needsFullSync = true
                 return@forEachObject
@@ -319,6 +342,7 @@ class SyncManager(
                 date = e.getLong("day"),
                 isSettlement = e.getBoolean("is_settlement"),
                 createdAt = e.getLong("created_at"),
+                awaitingUserId = awaitingId,
             )
             val expenseId = if (existing != null) {
                 expenses.updateExpense(row)
@@ -392,17 +416,25 @@ class SyncManager(
         return PullOutcome(full, news)
     }
 
-    /** Inserts or updates a person from the server; returns the local id. The profile photo stays local. */
+    /**
+     * Inserts or updates a person from the server; returns the local id. The profile photo itself is downloaded
+     * after the pull ([downloadPhotos]); here only its id, and a photo removed on the server goes off this phone.
+     */
     private suspend fun upsertPerson(person: JSONObject, myUid: String): Long {
         val users = db.userDao()
         val uid = person.getString("id")
         val existing = users.getByUid(uid)
+        val remotePhotoId = person.stringOrNull("photo_id")
+        // my photo from before photos went to the server has no id yet: uploadOldPhotoOnce sends it
+        val photoRemoved = remotePhotoId == null && existing?.remotePhotoId != null
+        if (photoRemoved) existing?.photoUri?.let(::deleteDownloadedPhoto)
         val row = UserEntity(
             id = existing?.id ?: 0,
             uid = uid,
             name = person.getString("name"),
             isMe = uid == myUid,
-            photoUri = existing?.photoUri,
+            photoUri = if (photoRemoved) null else existing?.photoUri,
+            remotePhotoId = remotePhotoId,
             paymentDetails = person.stringOrNull("payment_details"),
             defaultCurrency = person.optString("default_currency", "PLN"),
             hasAccount = person.optBoolean("has_account"),
@@ -427,6 +459,59 @@ class SyncManager(
         return result
     }
 
+    // ---------- profile photos ----------
+
+    /** Photos of the people in my groups (and mine, set on another phone) that this phone does not have yet. */
+    private suspend fun downloadPhotos() {
+        try {
+            for (person in db.userDao().getPhotosToDownload().take(PHOTOS_PER_SYNC)) {
+                val answer = try {
+                    api.call("photo", json("person_id" to person.uid))
+                } catch (e: ApiException) {
+                    if (e.status == 404) continue // removed meanwhile: the next pull says so
+                    throw e
+                }
+                val photoId = answer.getString("photo_id")
+                val file = File(context.filesDir, "$PHOTO_FOLDER/${person.uid}.jpg")
+                withContext(Dispatchers.IO) {
+                    file.parentFile?.mkdirs()
+                    file.writeBytes(Base64.decode(answer.getString("data"), Base64.DEFAULT))
+                }
+                db.userDao().update(
+                    (db.userDao().getById(person.id) ?: continue).copy(photoUri = "${file.absolutePath}?v=$photoId", remotePhotoId = photoId)
+                )
+            }
+        } catch (e: IOException) {
+            // offline or the server busy: the photos wait for the next sync, the sync itself went through
+        } catch (e: ApiException) {
+        } catch (e: org.json.JSONException) {
+        }
+    }
+
+    /** Only downloaded photos are deleted here; my own chosen photo belongs to ProfilePhotos. */
+    private fun deleteDownloadedPhoto(stored: String) {
+        val file = File(stored.substringBefore('?'))
+        if (file.parentFile?.name == PHOTO_FOLDER) file.delete()
+    }
+
+    /**
+     * A profile photo chosen in a version of the app that kept it on the phone only: sent once, so the others see
+     * it too. Photos chosen since then go out right away ([com.fairshare.data.FairShareRepository.updatePhotoUri]).
+     */
+    private suspend fun uploadOldPhotoOnce() {
+        val me = db.userDao().getMe() ?: return
+        if (me.remotePhotoId != null) return
+        val path = me.photoUri?.substringBefore('?') ?: return
+        val file = File(path)
+        if (!file.isFile || file.length() > MAX_PHOTO_BYTES) return
+        val photoId = UUID.randomUUID().toString()
+        val data = withContext(Dispatchers.IO) { Base64.encodeToString(file.readBytes(), Base64.NO_WRAP) }
+        db.withTransaction {
+            db.userDao().update(me.copy(photoUri = "$path?v=$photoId", remotePhotoId = photoId))
+            db.enqueue(Ops.SET_PHOTO, json("photo_id" to photoId, "data" to data))
+        }
+    }
+
     private fun notifyAbout(outcome: PullOutcome) {
         val news = outcome.newActivity
         if (news.isEmpty()) return
@@ -441,6 +526,11 @@ class SyncManager(
     private companion object {
         const val PUSH_BATCH = 100
         const val MAX_ROUNDS = 5
+        /** Downloaded profile photos of other people, in the app's private files. */
+        const val PHOTO_FOLDER = "avatars"
+        const val PHOTOS_PER_SYNC = 20
+        /** The server takes up to 300 KB; ProfilePhotos saves 512 px, usually under 100 KB. */
+        const val MAX_PHOTO_BYTES = 290 * 1024L
     }
 }
 

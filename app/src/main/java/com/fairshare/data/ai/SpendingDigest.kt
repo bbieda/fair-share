@@ -17,7 +17,6 @@ import java.time.format.DateTimeFormatter
 data class Digest(
     val from: LocalDate,
     val to: LocalDate,
-    val currency: String,
     /** My part of the spending (repayments left out), this week and the week before. */
     val total: Long,
     val previousTotal: Long,
@@ -86,7 +85,6 @@ class SpendingDigestBuilder(private val db: FairShareDatabase, private val setti
         return Digest(
             from = LocalDate.ofEpochDay(from),
             to = today,
-            currency = me.defaultCurrency,
             total = categories.sumOf { it.total },
             previousTotal = previous.sumOf { it.total },
             expenseCount = expenses.getMyExpenseCount(me.id, from, to),
