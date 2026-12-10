@@ -92,12 +92,11 @@ fun FairShareApp() {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val route = backStackEntry?.destination?.route
-    // Secondary screens keep the tab they belong to highlighted
+    // Secondary screens keep the tab they belong to highlighted. "Rozlicz się" opens both from Pulpit and from a
+    // group, so it belongs to the tab of the screen it was opened from.
     val current = when (route) {
-        Routes.GROUP -> Destination.Grupy
-        Routes.SETTLE -> Destination.Pulpit
-        Routes.STATS -> Destination.Statystyki
-        else -> Destination.entries.firstOrNull { it.route == route }
+        Routes.SETTLE -> tabOf(navController.previousBackStackEntry?.destination?.route) ?: Destination.Pulpit
+        else -> tabOf(route)
     }
 
     // Profile photo (shown in every screen header) and the number of unread activity entries
@@ -303,6 +302,13 @@ private object ScanHandover {
         forForm = null
         waiting.clear()
     }
+}
+
+/** The bottom-bar tab a screen belongs to: a tab's own screen, or a screen that always sits on one tab. */
+private fun tabOf(route: String?): Destination? = when (route) {
+    Routes.GROUP -> Destination.Grupy
+    Routes.STATS -> Destination.Statystyki
+    else -> Destination.entries.firstOrNull { it.route == route }
 }
 
 private fun addExpenseRoute(groupId: Long?): String =
